@@ -1,0 +1,1037 @@
+/* =========================================================
+   轻词提词器 - 高精度提词播放引擎
+   rAF 亚像素 GPU 滚动、镜像/基准线对称、手势防误触、无障碍焦点与 Wake Lock 竞态保护
+   ========================================================= */
+(function (global) {
+  'use strict';
+
+  const NS = (global.LitePrompter = global.LitePrompter || {});
+
+  class PrompterEngine {
+    constructor(options) {
+      this.getSettings = options.getSettings;
+      this.updateSettings = options.updateSettings;
+      this.resetSettings = options.resetSettings;
+      this.showToast = options.showToast;
+      this.onClose = options.onClose || function () {};
+
+      this.isOpen = false;
+      this.isPlaying = false;
+      this.scrollY = 0;
+      this.maxScroll = 0;
+      this.rafId = null;
+      this.lastFrameTime = 0;
+      this.hudTimer = null;
+      this.hudPinned = false;
+      this.chapters = [];
+      this.wakeLock = null;
+      this._wakeLockSeq = 0;
+      this._warnedInsecureWakeLock = false;
+      this.countdownTimer = null;
+      this.countdownActive = false;
+
+      // rAF HUD 脏检查缓存
+      this._lastSliderVal = '';
+      this._lastPctText = '';
+      this._lastTimeText = '';
+
+      // 触摸/鼠标拖拽状态
+      this.dragState = {
+        active: false,
+        pointerId: null,
+        startY: 0,
+        startScrollY: 0,
+        moved: false,
+        wasPlaying: false
+      };
+
+      this._cacheDom();
+      this._bindEvents();
+    }
+
+    _cacheDom() {
+      const $ = (id) => document.getElementById(id);
+      this.studioView = $('studioView');
+      this.overlay = $('prompterOverlay');
+      this.stage = $('prompterStage');
+      this.mirrorLayer = $('prompterMirrorLayer');
+      this.content = $('prompterContent');
+      this.topHud = $('prompterTopHud');
+      this.bottomHud = $('prompterBottomHud');
+      this.titleEl = $('prompterScriptTitle');
+      this.timeInfoEl = $('prompterTimeInfo');
+      this.wakeLockBadge = $('wakeLockBadge');
+
+      this.progressSlider = $('prompterProgress');
+      this.percentEl = $('prompterPercent');
+      this.hudSpeedVal = $('hudSpeedVal');
+      this.hudFontVal = $('hudFontVal');
+
+      this.btnExit = $('btnExitPrompter');
+      this.btnPlayPause = $('btnPlayPause');
+      this.iconPlay = $('iconPlay');
+      this.iconPause = $('iconPause');
+      this.btnReset = $('btnResetScroll');
+      this.btnSpeedDown = $('btnSpeedDown');
+      this.btnSpeedUp = $('btnSpeedUp');
+      this.btnFontDown = $('btnFontDown');
+      this.btnFontUp = $('btnFontUp');
+      this.btnKeepHud = $('btnKeepHud');
+      this.btnHudMirror = $('btnHudMirror');
+      this.btnFullscreen = $('btnFullscreen');
+      this.btnSettings = $('btnPrompterSettings');
+      this.btnChapters = $('btnChaptersDrawer');
+
+      this.settingsDrawer = $('settingsDrawer');
+      this.btnCloseSettings = $('btnCloseSettings');
+      this.chaptersDrawer = $('chaptersDrawer');
+      this.btnCloseChapters = $('btnCloseChapters');
+      this.chaptersList = $('chaptersList');
+
+      this.countdownOverlay = $('countdownOverlay');
+      this.countdownNumber = $('countdownNumber');
+
+      // 参数抽屉控件
+      this.setSpeed = $('setSpeed');
+      this.setSpeedVal = $('setSpeedVal');
+      this.setFontSize = $('setFontSize');
+      this.setFontSizeVal = $('setFontSizeVal');
+      this.setLineHeight = $('setLineHeight');
+      this.setLineHeightVal = $('setLineHeightVal');
+      this.setMargin = $('setMargin');
+      this.setMarginVal = $('setMarginVal');
+      this.setGuidePos = $('setGuidePos');
+      this.setGuidePosVal = $('setGuidePosVal');
+      this.segMirror = $('segMirror');
+      this.segAlign = $('segAlign');
+      this.segCountdown = $('segCountdown');
+      this.segArrowMode = $('segArrowMode');
+      this.swatchGroup = $('swatchGroup');
+      this.chkShowGuide = $('chkShowGuide');
+      this.chkFocusMask = $('chkFocusMask');
+      this.btnResetSettings = $('btnResetSettings');
+    }
+
+    _bindEvents() {
+      const blurOnPointerClick = (e, btn, fn) => {
+        // 指针点击后主动移除焦点，避免后续按空格/回车误重复激活按钮而非控制播放
+        if (e && e.detail > 0 && btn && typeof btn.blur === 'function') {
+          btn.blur();
+          if (this.stage && typeof this.stage.focus === 'function') {
+            try {
+              this.stage.focus({ preventScroll: true });
+            } catch (_) {}
+          }
+        }
+        fn();
+      };
+
+      this.btnExit.addEventListener('click', (e) => blurOnPointerClick(e, this.btnExit, () => this.close()));
+      this.btnPlayPause.addEventListener('click', (e) => blurOnPointerClick(e, this.btnPlayPause, () => this.togglePlay(true)));
+      this.btnReset.addEventListener('click', (e) => blurOnPointerClick(e, this.btnReset, () => this.resetScroll()));
+
+      this.btnSpeedDown.addEventListener('click', (e) => blurOnPointerClick(e, this.btnSpeedDown, () => this.adjustSpeed(-0.5)));
+      this.btnSpeedUp.addEventListener('click', (e) => blurOnPointerClick(e, this.btnSpeedUp, () => this.adjustSpeed(0.5)));
+      this.btnFontDown.addEventListener('click', (e) => blurOnPointerClick(e, this.btnFontDown, () => this.adjustFontSize(-4)));
+      this.btnFontUp.addEventListener('click', (e) => blurOnPointerClick(e, this.btnFontUp, () => this.adjustFontSize(4)));
+
+      this.btnKeepHud.addEventListener('click', (e) =>
+        blurOnPointerClick(e, this.btnKeepHud, () => {
+          this.hudPinned = !this.hudPinned;
+          this.btnKeepHud.classList.toggle('active', this.hudPinned);
+          this.btnKeepHud.setAttribute('aria-pressed', String(this.hudPinned));
+          if (this.hudPinned) {
+            this.showHud(false);
+            this.showToast('控制栏已锁定常显');
+          } else {
+            this.scheduleHudHide();
+            this.showToast('控制栏播放时自动隐藏');
+          }
+        })
+      );
+
+      this.btnHudMirror.addEventListener('click', (e) => blurOnPointerClick(e, this.btnHudMirror, () => this.toggleHorizontalMirror()));
+      this.btnFullscreen.addEventListener('click', (e) => blurOnPointerClick(e, this.btnFullscreen, () => this.toggleFullscreen()));
+
+      this.btnSettings.addEventListener('click', (e) => blurOnPointerClick(e, this.btnSettings, () => this.toggleDrawer('settings')));
+      this.btnCloseSettings.addEventListener('click', () => this.closeDrawers());
+      this.btnChapters.addEventListener('click', (e) => blurOnPointerClick(e, this.btnChapters, () => this.toggleDrawer('chapters')));
+      this.btnCloseChapters.addEventListener('click', () => this.closeDrawers());
+
+      // 进度条拖动定位（释放后 blur，防止阻断蓝牙翻页笔或键盘方向键）
+      this.progressSlider.addEventListener('input', () => {
+        const ratio = Number(this.progressSlider.value) / 1000;
+        this.setScrollY(ratio * this.maxScroll);
+        this.showHud(false);
+      });
+      this.progressSlider.addEventListener('change', () => {
+        this.progressSlider.blur();
+        if (this.isPlaying) this.scheduleHudHide();
+      });
+
+      // 倒计时点击立即开播
+      this.countdownOverlay.addEventListener('click', () => {
+        this.cancelCountdown();
+        this.startPlayingImmediately();
+      });
+
+      // 舞台触控手势与点击播放/暂停（pointercancel 与 pointerup 严格分离）
+      this.stage.addEventListener('pointerdown', (e) => this._onPointerDown(e));
+      this.stage.addEventListener('pointermove', (e) => this._onPointerMove(e));
+      this.stage.addEventListener('pointerup', (e) => this._onPointerUp(e));
+      this.stage.addEventListener('pointercancel', (e) => this._onPointerCancel(e));
+
+      // 鼠标滚轮微调
+      this.stage.addEventListener(
+        'wheel',
+        (e) => {
+          if (!this.isOpen) return;
+          e.preventDefault();
+          const dir = this._isVerticallyFlipped() ? -1 : 1;
+          this.setScrollY(this.scrollY + e.deltaY * 0.65 * dir);
+          this.showHud(true);
+        },
+        { passive: false }
+      );
+
+      // 抽屉内滑块双向绑定（拖动结束后 blur）
+      const bindRange = (inputEl, key, recalc) => {
+        inputEl.addEventListener('input', () => {
+          const patch = {};
+          patch[key] = Number(inputEl.value);
+          this.updateSettings(patch);
+          this.applySettings(recalc);
+        });
+        inputEl.addEventListener('change', () => {
+          inputEl.blur();
+        });
+      };
+
+      bindRange(this.setSpeed, 'speed', false);
+      bindRange(this.setFontSize, 'fontSize', true);
+      bindRange(this.setLineHeight, 'lineHeight', true);
+      bindRange(this.setMargin, 'marginX', true);
+      bindRange(this.setGuidePos, 'guidePos', true);
+
+      this._bindSegmented(this.segMirror, (val) => {
+        this.updateSettings({ mirror: val });
+        this.applySettings(true);
+      });
+      this._bindSegmented(this.segAlign, (val) => {
+        this.updateSettings({ align: val });
+        this.applySettings(false);
+      });
+      this._bindSegmented(this.segCountdown, (val) => {
+        this.updateSettings({ countdown: Number(val) });
+        this.applySettings(false);
+      });
+      this._bindSegmented(this.segArrowMode, (val) => {
+        this.updateSettings({ arrowMode: val });
+        this.applySettings(false);
+      });
+
+      this.swatchGroup.addEventListener('click', (e) => {
+        const btn = e.target.closest('button[data-val]');
+        if (!btn) return;
+        this._releasePointerFocus(e, btn);
+        this.updateSettings({ prompterTheme: btn.dataset.val });
+        this.applySettings(false);
+      });
+
+      this.chkShowGuide.addEventListener('change', () => {
+        this.updateSettings({ showGuide: this.chkShowGuide.checked });
+        this.applySettings(false);
+        this.chkShowGuide.blur();
+      });
+      this.chkFocusMask.addEventListener('change', () => {
+        this.updateSettings({ focusMask: this.chkFocusMask.checked });
+        this.applySettings(false);
+        this.chkFocusMask.blur();
+      });
+
+      this.btnResetSettings.addEventListener('click', (e) => {
+        this._releasePointerFocus(e, this.btnResetSettings);
+        this.resetSettings();
+        this.applySettings(true);
+        this.showToast('已恢复默认提词参数');
+      });
+
+      // 键盘与蓝牙翻页笔快捷键
+      document.addEventListener('keydown', (e) => this._onKeyDown(e));
+
+      // 平板横竖屏旋转及进出全屏时保持阅读进度百分比并重算上下留白
+      const handleViewportChange = () => {
+        if (!this.isOpen) return;
+        const ratio = this.maxScroll > 0 ? this.scrollY / this.maxScroll : 0;
+        this._recalcBounds();
+        this.setScrollY(ratio * this.maxScroll);
+      };
+      window.addEventListener('resize', handleViewportChange);
+      document.addEventListener('fullscreenchange', handleViewportChange);
+      document.addEventListener('webkitfullscreenchange', handleViewportChange);
+
+      // 页面重新可见时恢复防息屏 Wake Lock
+      document.addEventListener('visibilitychange', () => {
+        if (this.isOpen && document.visibilityState === 'visible') {
+          this._requestWakeLock();
+        }
+      });
+    }
+
+    _releasePointerFocus(e, el) {
+      if (e && e.detail > 0 && el && typeof el.blur === 'function') {
+        el.blur();
+        if (this.stage && typeof this.stage.focus === 'function') {
+          try {
+            this.stage.focus({ preventScroll: true });
+          } catch (_) {}
+        }
+      }
+    }
+
+    _bindSegmented(container, onChange) {
+      container.addEventListener('click', (e) => {
+        const btn = e.target.closest('button[data-val]');
+        if (!btn) return;
+        this._releasePointerFocus(e, btn);
+        onChange(btn.dataset.val);
+      });
+    }
+
+    _isVerticallyFlipped() {
+      const m = this.getSettings().mirror;
+      return m === 'vertical' || m === 'both';
+    }
+
+    _pxPerSecond() {
+      const speed = Number(this.getSettings().speed) || 3.5;
+      return speed * 26;
+    }
+
+    open(script) {
+      const parsed = NS.Parser.parseScriptToHtml(script.content);
+      this.chapters = parsed.chapters;
+      this.titleEl.textContent = script.title || '未命名稿件';
+      this.content.innerHTML = parsed.html;
+      this._renderChaptersDrawer();
+
+      this.isOpen = true;
+      this.isPlaying = false;
+      this.scrollY = 0;
+      this._lastSliderVal = '';
+      this._lastPctText = '';
+      this._lastTimeText = '';
+
+      this._openerEl = document.activeElement;
+      this.closeDrawers();
+      this.overlay.hidden = false;
+      if (this.studioView) {
+        this.studioView.inert = true;
+        this.studioView.setAttribute('aria-hidden', 'true');
+      }
+      document.body.style.overflow = 'hidden';
+
+      this.applySettings(true);
+      this.setScrollY(0);
+      this._updatePlayIcon();
+      this.showHud(false);
+      this._requestWakeLock();
+
+      if (typeof this.stage.focus === 'function') {
+        try {
+          this.stage.focus({ preventScroll: true });
+        } catch (_) {}
+      }
+    }
+
+    close() {
+      if (!this.isOpen) return;
+      this.cancelCountdown();
+      this.pause();
+      this.closeDrawers();
+      this._releaseWakeLock();
+      this._exitFullscreenIfNeeded();
+      this.isOpen = false;
+      this.overlay.hidden = true;
+      document.body.style.overflow = '';
+      if (this.studioView && document.body.dataset.modalOpen !== 'true') {
+        this.studioView.inert = false;
+        this.studioView.setAttribute('aria-hidden', 'false');
+      }
+      const opener = this._openerEl;
+      this._openerEl = null;
+      if (opener && typeof opener.focus === 'function' && document.contains(opener) && document.body.dataset.modalOpen !== 'true') {
+        try {
+          opener.focus({ preventScroll: true });
+        } catch (_) {}
+      }
+      this.onClose();
+    }
+
+    applySettings(recalcScroll) {
+      const s = this.getSettings();
+      const prevRatio = recalcScroll && this.maxScroll > 0 ? this.scrollY / this.maxScroll : null;
+      const vFlipped = this._isVerticallyFlipped();
+
+      this.overlay.setAttribute('data-prompter-theme', s.prompterTheme);
+      this.overlay.style.setProperty('--p-guide-pos', s.guidePos + '%');
+      this.overlay.classList.toggle('no-guide', !s.showGuide);
+      this.overlay.classList.toggle('no-focus-mask', !s.focusMask);
+      this.overlay.classList.toggle('is-v-flipped', vFlipped);
+
+      if (this.isOpen) {
+        const nb = this._getNativeBridge();
+        if (nb && typeof nb.setStatusBarTheme === 'function') {
+          try {
+            nb.setStatusBarTheme(s.prompterTheme === 'paper-light');
+          } catch (_) {}
+        }
+      }
+
+      // 镜像仅作用在文字舞台层，控制按钮永不倒置
+      this.mirrorLayer.classList.remove('mirror-horizontal', 'mirror-vertical', 'mirror-both');
+      if (s.mirror === 'horizontal') this.mirrorLayer.classList.add('mirror-horizontal');
+      else if (s.mirror === 'vertical') this.mirrorLayer.classList.add('mirror-vertical');
+      else if (s.mirror === 'both') this.mirrorLayer.classList.add('mirror-both');
+
+      // 基于舞台真实像素高度对称设置上下留白，保证基准线在 15%~55% 任意位置首末行都能滚到位
+      const stageH = this.stage.clientHeight || window.innerHeight;
+      const guidePx = (s.guidePos / 100) * stageH;
+      const padTop = Math.max(16, Math.round(guidePx - s.fontSize * 0.35));
+      const padBottom = Math.max(24, Math.round(stageH - guidePx + s.fontSize * 0.65));
+
+      this.content.style.fontSize = s.fontSize + 'px';
+      this.content.style.lineHeight = String(s.lineHeight);
+      this.content.style.paddingLeft = s.marginX + '%';
+      this.content.style.paddingRight = s.marginX + '%';
+      this.content.style.paddingTop = padTop + 'px';
+      this.content.style.paddingBottom = padBottom + 'px';
+      this.content.classList.toggle('align-center', s.align === 'center');
+
+      // 同步 HUD 读数
+      this.hudSpeedVal.textContent = Number(s.speed).toFixed(1);
+      this.hudFontVal.textContent = String(s.fontSize);
+      const isHMirror = s.mirror === 'horizontal' || s.mirror === 'both';
+      this.btnHudMirror.classList.toggle('active', isHMirror);
+      this.btnHudMirror.setAttribute('aria-pressed', String(isHMirror));
+
+      // 同步抽屉控件
+      this.setSpeed.value = String(s.speed);
+      this.setSpeedVal.textContent = Number(s.speed).toFixed(1);
+      this.setFontSize.value = String(s.fontSize);
+      this.setFontSizeVal.textContent = s.fontSize + 'px';
+      this.setLineHeight.value = String(s.lineHeight);
+      this.setLineHeightVal.textContent = Number(s.lineHeight).toFixed(2);
+      this.setMargin.value = String(s.marginX);
+      this.setMarginVal.textContent = s.marginX + '%';
+      this.setGuidePos.value = String(s.guidePos);
+      this.setGuidePosVal.textContent = s.guidePos + '%';
+
+      this._syncSegmented(this.segMirror, s.mirror);
+      this._syncSegmented(this.segAlign, s.align);
+      this._syncSegmented(this.segCountdown, String(s.countdown));
+      this._syncSegmented(this.segArrowMode, s.arrowMode);
+      this._syncSegmented(this.swatchGroup, s.prompterTheme);
+
+      this.chkShowGuide.checked = Boolean(s.showGuide);
+      this.chkFocusMask.checked = Boolean(s.focusMask);
+
+      if (this.isOpen) {
+        this._recalcBounds();
+        if (prevRatio !== null) {
+          this.setScrollY(prevRatio * this.maxScroll);
+        } else {
+          this._updateProgressHud();
+        }
+      }
+    }
+
+    _syncSegmented(container, activeVal) {
+      const buttons = container.querySelectorAll('button[data-val]');
+      buttons.forEach((btn) => {
+        const isActive = btn.dataset.val === activeVal;
+        btn.classList.toggle('active', isActive);
+        btn.setAttribute('aria-pressed', String(isActive));
+      });
+    }
+
+    _recalcBounds() {
+      const stageH = this.stage.clientHeight || window.innerHeight;
+      const s = this.getSettings();
+      const guidePx = (s.guidePos / 100) * stageH;
+      this.content.style.paddingTop = Math.max(16, Math.round(guidePx - s.fontSize * 0.35)) + 'px';
+      this.content.style.paddingBottom = Math.max(24, Math.round(stageH - guidePx + s.fontSize * 0.65)) + 'px';
+      const contentH = this.content.scrollHeight || 0;
+      this.maxScroll = Math.max(0, contentH - stageH);
+      if (this.scrollY > this.maxScroll) {
+        this.scrollY = this.maxScroll;
+      }
+      this._applyTransform();
+      this._updateProgressHud();
+    }
+
+    _applyTransform() {
+      this.content.style.transform = 'translate3d(0, ' + (-this.scrollY).toFixed(2) + 'px, 0)';
+    }
+
+    setScrollY(val) {
+      const clamped = Math.max(0, Math.min(this.maxScroll, Number(val) || 0));
+      this.scrollY = clamped;
+      this._applyTransform();
+      this._updateProgressHud();
+    }
+
+    _updateProgressHud() {
+      const ratio = this.maxScroll > 0 ? this.scrollY / this.maxScroll : 0;
+      const sliderVal = String(Math.round(ratio * 1000));
+      const pctText = Math.round(ratio * 100) + '%';
+
+      const pxSec = this._pxPerSecond();
+      const totalSec = pxSec > 0 ? this.maxScroll / pxSec : 0;
+      const elapsedSec = pxSec > 0 ? this.scrollY / pxSec : 0;
+      const timeText = NS.Parser.formatClock(elapsedSec) + ' / ' + NS.Parser.formatClock(totalSec);
+
+      if (sliderVal !== this._lastSliderVal) {
+        this._lastSliderVal = sliderVal;
+        this.progressSlider.value = sliderVal;
+      }
+      if (pctText !== this._lastPctText) {
+        this._lastPctText = pctText;
+        this.percentEl.textContent = pctText;
+      }
+      if (timeText !== this._lastTimeText) {
+        this._lastTimeText = timeText;
+        this.timeInfoEl.textContent = timeText;
+      }
+    }
+
+    togglePlay(allowCountdown) {
+      if (this.countdownActive) {
+        this.cancelCountdown();
+        this.startPlayingImmediately();
+        return;
+      }
+
+      if (this.isPlaying) {
+        this.pause();
+        return;
+      }
+
+      if (this.maxScroll > 0 && this.scrollY >= this.maxScroll - 2) {
+        this.setScrollY(0);
+      }
+
+      const countdown = Number(this.getSettings().countdown) || 0;
+      if (allowCountdown && countdown > 0 && this.scrollY < 10) {
+        this._startCountdown(countdown);
+      } else {
+        this.startPlayingImmediately();
+      }
+    }
+
+    _startCountdown(seconds) {
+      this.closeDrawers();
+      this.countdownActive = true;
+      let remaining = Math.max(1, Math.round(seconds));
+      this.countdownOverlay.hidden = false;
+
+      const tick = () => {
+        if (!this.countdownActive) return;
+        if (remaining <= 0) {
+          this.cancelCountdown();
+          this.startPlayingImmediately();
+          return;
+        }
+        this.countdownNumber.textContent = String(remaining);
+        this.countdownNumber.style.animation = 'none';
+        void this.countdownNumber.offsetWidth;
+        this.countdownNumber.style.animation = '';
+
+        remaining -= 1;
+        this.countdownTimer = setTimeout(tick, 1000);
+      };
+
+      tick();
+    }
+
+    cancelCountdown() {
+      if (this.countdownTimer) {
+        clearTimeout(this.countdownTimer);
+        this.countdownTimer = null;
+      }
+      this.countdownActive = false;
+      this.countdownOverlay.hidden = true;
+    }
+
+    startPlayingImmediately() {
+      if (this.isPlaying) return;
+      this.isPlaying = true;
+      this.lastFrameTime = performance.now();
+      this._updatePlayIcon();
+      this.scheduleHudHide();
+      this.rafId = requestAnimationFrame((ts) => this._loop(ts));
+    }
+
+    pause() {
+      this.isPlaying = false;
+      if (this.rafId) {
+        cancelAnimationFrame(this.rafId);
+        this.rafId = null;
+      }
+      this._updatePlayIcon();
+      this.showHud(false);
+    }
+
+    _loop(timestamp) {
+      if (!this.isPlaying) return;
+      const dt = Math.min(0.1, Math.max(0, (timestamp - this.lastFrameTime) / 1000));
+      this.lastFrameTime = timestamp;
+
+      const nextY = this.scrollY + this._pxPerSecond() * dt;
+      if (nextY >= this.maxScroll) {
+        this.setScrollY(this.maxScroll);
+        this.pause();
+        this.showToast('提词已播放完毕');
+        return;
+      }
+
+      this.setScrollY(nextY);
+      this.rafId = requestAnimationFrame((ts) => this._loop(ts));
+    }
+
+    _updatePlayIcon() {
+      const playing = Boolean(this.isPlaying);
+      this.iconPlay.classList.toggle('is-hidden', playing);
+      this.iconPause.classList.toggle('is-hidden', !playing);
+      if (playing) {
+        this.iconPlay.setAttribute('hidden', '');
+        this.iconPause.removeAttribute('hidden');
+      } else {
+        this.iconPlay.removeAttribute('hidden');
+        this.iconPause.setAttribute('hidden', '');
+      }
+      this.btnPlayPause.setAttribute('aria-label', playing ? '暂停提词' : '开始提词');
+    }
+
+    resetScroll() {
+      this.cancelCountdown();
+      this.pause();
+      this.setScrollY(0);
+      this.showToast('已回到稿件开头');
+    }
+
+    adjustSpeed(delta) {
+      const current = Number(this.getSettings().speed) || 3.5;
+      const next = Math.max(0.5, Math.min(15, Math.round((current + delta) * 10) / 10));
+      this.updateSettings({ speed: next });
+      this.applySettings(false);
+      this.showToast('滚动速度 ' + next.toFixed(1));
+    }
+
+    adjustFontSize(delta) {
+      const current = Number(this.getSettings().fontSize) || 56;
+      const next = Math.max(28, Math.min(110, current + delta));
+      this.updateSettings({ fontSize: next });
+      this.applySettings(true);
+      this.showToast('字号 ' + next + 'px');
+    }
+
+    jumpLines(lines) {
+      const s = this.getSettings();
+      // 翻页笔/方向键语义始终按正文顺序快进(+)/快退(-)，不随垂直镜像颠倒
+      const step = s.fontSize * s.lineHeight * lines;
+      this.setScrollY(this.scrollY + step);
+    }
+
+    toggleHorizontalMirror() {
+      const cur = this.getSettings().mirror;
+      const next = NS.Storage.toggleHorizontalMirrorMode(cur);
+      this.updateSettings({ mirror: next });
+      this.applySettings(false);
+      this.showToast(next === 'horizontal' || next === 'both' ? '已开启水平镜像' : '已关闭水平镜像');
+    }
+
+    _setHudHiddenState(hidden) {
+      this.overlay.classList.toggle('hud-hidden', hidden);
+      [this.topHud, this.bottomHud].forEach((hud) => {
+        if (!hud) return;
+        if (hidden && document.activeElement && hud.contains(document.activeElement)) {
+          document.activeElement.blur();
+          if (typeof this.stage.focus === 'function') {
+            try {
+              this.stage.focus({ preventScroll: true });
+            } catch (_) {}
+          }
+        }
+        hud.inert = hidden;
+        hud.setAttribute('aria-hidden', hidden ? 'true' : 'false');
+      });
+    }
+
+    showHud(autoHideIfPlaying) {
+      this._setHudHiddenState(false);
+      if (this.hudTimer) {
+        clearTimeout(this.hudTimer);
+        this.hudTimer = null;
+      }
+      if (autoHideIfPlaying && this.isPlaying && !this.hudPinned && !this._hasOpenDrawer()) {
+        this.scheduleHudHide();
+      }
+    }
+
+    scheduleHudHide() {
+      if (this.hudTimer) clearTimeout(this.hudTimer);
+      if (this.hudPinned || this._hasOpenDrawer() || !this.isPlaying) return;
+      this.hudTimer = setTimeout(() => {
+        if (this.isPlaying && !this.hudPinned && !this._hasOpenDrawer()) {
+          this._setHudHiddenState(true);
+        }
+      }, 2800);
+    }
+
+    _hasOpenDrawer() {
+      return !this.settingsDrawer.hidden || !this.chaptersDrawer.hidden;
+    }
+
+    toggleDrawer(which) {
+      const target = which === 'settings' ? this.settingsDrawer : this.chaptersDrawer;
+      const other = which === 'settings' ? this.chaptersDrawer : this.settingsDrawer;
+      other.hidden = true;
+      target.hidden = !target.hidden;
+
+      if (!target.hidden) {
+        this.showHud(false);
+      } else if (this.isPlaying) {
+        this.scheduleHudHide();
+      }
+    }
+
+    closeDrawers() {
+      const hadFocusInDrawer =
+        document.activeElement &&
+        ((this.settingsDrawer && this.settingsDrawer.contains(document.activeElement)) ||
+          (this.chaptersDrawer && this.chaptersDrawer.contains(document.activeElement)));
+      this.settingsDrawer.hidden = true;
+      this.chaptersDrawer.hidden = true;
+      if (hadFocusInDrawer && this.stage && typeof this.stage.focus === 'function') {
+        try {
+          this.stage.focus({ preventScroll: true });
+        } catch (_) {}
+      }
+      if (this.isPlaying) this.scheduleHudHide();
+    }
+
+    _renderChaptersDrawer() {
+      this.chaptersList.innerHTML = '';
+      if (!this.chapters.length) {
+        const empty = document.createElement('p');
+        empty.style.color = '#94a3b8';
+        empty.style.fontSize = '13px';
+        empty.style.lineHeight = '1.6';
+        empty.textContent = '当前稿件暂无章节标记。在编辑区行首添加 "# 章节名" 即可生成可快速跳转的目录。';
+        this.chaptersList.appendChild(empty);
+        return;
+      }
+
+      this.chapters.forEach((ch) => {
+        const btn = document.createElement('button');
+        btn.className = 'chapter-item-btn';
+        btn.textContent = ch.index + 1 + '. ' + ch.title;
+        btn.addEventListener('click', () => {
+          this._jumpToChapter(ch.index);
+          this.closeDrawers();
+        });
+        this.chaptersList.appendChild(btn);
+      });
+    }
+
+    _jumpToChapter(index) {
+      const el = this.content.querySelector('[data-chapter-index="' + index + '"]');
+      if (!el) return;
+      const stageH = this.stage.clientHeight || window.innerHeight;
+      const guidePx = ((this.getSettings().guidePos || 30) / 100) * stageH;
+      const targetScroll = this._isVerticallyFlipped()
+        ? el.offsetTop + el.offsetHeight - guidePx - 12
+        : el.offsetTop - guidePx + 12;
+      this.setScrollY(targetScroll);
+      this.showToast('已跳转至：' + this.chapters[index].title);
+    }
+
+    _onPointerDown(e) {
+      if (e.button !== undefined && e.button !== 0) return;
+      // 忽略多指并发按下，避免第二根手指抢占当前拖拽并误触暂停
+      if (this.dragState.active) return;
+      if (this._hasOpenDrawer()) {
+        this.closeDrawers();
+        return;
+      }
+      this.dragState.active = true;
+      this.dragState.pointerId = e.pointerId;
+      this.dragState.startY = e.clientY;
+      this.dragState.startScrollY = this.scrollY;
+      this.dragState.moved = false;
+      this.dragState.wasPlaying = this.isPlaying;
+      try {
+        this.stage.setPointerCapture(e.pointerId);
+      } catch (_) {}
+    }
+
+    _onPointerMove(e) {
+      if (!this.dragState.active || e.pointerId !== this.dragState.pointerId) return;
+      const dy = e.clientY - this.dragState.startY;
+      if (!this.dragState.moved && Math.abs(dy) > 8) {
+        this.dragState.moved = true;
+        if (this.isPlaying && this.rafId) {
+          cancelAnimationFrame(this.rafId);
+          this.rafId = null;
+        }
+      }
+      if (this.dragState.moved) {
+        const dir = this._isVerticallyFlipped() ? -1 : 1;
+        this.setScrollY(this.dragState.startScrollY - dy * dir);
+      }
+    }
+
+    _onPointerUp(e) {
+      if (!this.dragState.active || e.pointerId !== this.dragState.pointerId) return;
+      this.dragState.active = false;
+      try {
+        this.stage.releasePointerCapture(e.pointerId);
+      } catch (_) {}
+
+      if (this.dragState.moved) {
+        if (this.dragState.wasPlaying && this.isPlaying && !this.rafId) {
+          this.lastFrameTime = performance.now();
+          this.rafId = requestAnimationFrame((ts) => this._loop(ts));
+        }
+        return;
+      }
+
+      // 仅纯轻触才切换播放/暂停
+      this.togglePlay(true);
+    }
+
+    _onPointerCancel(e) {
+      if (!this.dragState.active || e.pointerId !== this.dragState.pointerId) return;
+      const shouldResume = this.dragState.moved && this.dragState.wasPlaying && this.isPlaying && !this.rafId;
+      this.dragState.active = false;
+      this.dragState.moved = false;
+      try {
+        this.stage.releasePointerCapture(e.pointerId);
+      } catch (_) {}
+
+      if (shouldResume) {
+        this.lastFrameTime = performance.now();
+        this.rafId = requestAnimationFrame((ts) => this._loop(ts));
+      }
+    }
+
+    _onKeyDown(e) {
+      if (!this.isOpen) return;
+      if (document.body.dataset.modalOpen === 'true') return;
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
+
+      const target = e.target;
+      const tag = (target && target.tagName) || '';
+      const inputType = tag === 'INPUT' ? String(target.type || 'text').toLowerCase() : '';
+      const isTextControl =
+        tag === 'TEXTAREA' ||
+        (tag === 'INPUT' && ['range', 'checkbox', 'radio', 'button', 'submit', 'reset'].indexOf(inputType) === -1) ||
+        (target && target.isContentEditable);
+
+      if (isTextControl) return;
+
+      const key = e.key;
+      const isInteractiveButton =
+        tag === 'BUTTON' ||
+        tag === 'A' ||
+        (target && target.getAttribute && target.getAttribute('role') === 'button');
+      const isRangeInput = tag === 'INPUT' && inputType === 'range';
+
+      // 原生按钮聚焦时保留 Space / Enter 的默认点击激活语义
+      if (isInteractiveButton && (key === ' ' || key === 'Enter')) {
+        return;
+      }
+
+      // 滑块聚焦时保留方向键对其值的原生调节
+      if (isRangeInput && (key === 'ArrowLeft' || key === 'ArrowRight' || key === 'ArrowUp' || key === 'ArrowDown')) {
+        return;
+      }
+
+      const arrowMode = this.getSettings().arrowMode;
+
+      if (key === ' ' || key === 'Enter') {
+        e.preventDefault();
+        this.togglePlay(true);
+      } else if (key === 'Escape') {
+        e.preventDefault();
+        if (this._hasOpenDrawer()) this.closeDrawers();
+        else if (this.countdownActive) this.cancelCountdown();
+        else this.close();
+      } else if (key === 'ArrowRight' || key === '+' || key === '=') {
+        e.preventDefault();
+        this.adjustSpeed(0.5);
+      } else if (key === 'ArrowLeft' || key === '-' || key === '_') {
+        e.preventDefault();
+        this.adjustSpeed(-0.5);
+      } else if (key === 'ArrowDown' || key === 'PageDown') {
+        e.preventDefault();
+        if (arrowMode === 'speed') this.adjustSpeed(-0.5);
+        else this.jumpLines(2.5);
+      } else if (key === 'ArrowUp' || key === 'PageUp') {
+        e.preventDefault();
+        if (arrowMode === 'speed') this.adjustSpeed(0.5);
+        else this.jumpLines(-2.5);
+      } else if (key === ']') {
+        e.preventDefault();
+        this.adjustFontSize(4);
+      } else if (key === '[') {
+        e.preventDefault();
+        this.adjustFontSize(-4);
+      } else if (key === 'm' || key === 'M') {
+        e.preventDefault();
+        this.toggleHorizontalMirror();
+      } else if (key === 'r' || key === 'R') {
+        e.preventDefault();
+        this.resetScroll();
+      } else if (key === 'f' || key === 'F') {
+        e.preventDefault();
+        this.toggleFullscreen();
+      }
+    }
+
+    _getNativeBridge() {
+      try {
+        const nb = global.LitePrompterNative;
+        if (nb && typeof nb.isNativeApp === 'function' && nb.isNativeApp()) {
+          return nb;
+        }
+      } catch (_) {}
+      return null;
+    }
+
+    async _requestWakeLock() {
+      this._wakeLockSeq += 1;
+      const seq = this._wakeLockSeq;
+
+      const nb = this._getNativeBridge();
+      if (nb && typeof nb.setKeepScreenOn === 'function') {
+        try {
+          nb.setKeepScreenOn(true);
+          this.wakeLockBadge.hidden = false;
+        } catch (_) {
+          this.wakeLockBadge.hidden = true;
+        }
+        return;
+      }
+
+      if (!window.isSecureContext || !('wakeLock' in navigator)) {
+        this.wakeLockBadge.hidden = true;
+        if (!window.isSecureContext && !this._warnedInsecureWakeLock) {
+          this._warnedInsecureWakeLock = true;
+          this.showToast('当前为普通 HTTP 环境，浏览器禁用了屏幕常亮（防息屏）功能');
+        }
+        return;
+      }
+
+      try {
+        if (this.wakeLock) return;
+        const lock = await navigator.wakeLock.request('screen');
+        // 竞态检查：如果在等待授权期间已退出提词器或被更新的请求取代，立刻释放
+        if (!this.isOpen || seq !== this._wakeLockSeq) {
+          await lock.release().catch(() => {});
+          return;
+        }
+        this.wakeLock = lock;
+        this.wakeLockBadge.hidden = false;
+        lock.addEventListener('release', () => {
+          if (this.wakeLock === lock) {
+            this.wakeLock = null;
+            this.wakeLockBadge.hidden = true;
+          }
+        });
+      } catch (_) {
+        this.wakeLockBadge.hidden = true;
+      }
+    }
+
+    async _releaseWakeLock() {
+      this._wakeLockSeq += 1;
+      const nb = this._getNativeBridge();
+      if (nb && typeof nb.setKeepScreenOn === 'function') {
+        try {
+          nb.setKeepScreenOn(false);
+        } catch (_) {}
+      }
+      const lock = this.wakeLock;
+      this.wakeLock = null;
+      this.wakeLockBadge.hidden = true;
+      if (!lock) return;
+      try {
+        await lock.release();
+      } catch (_) {}
+    }
+
+    async toggleFullscreen() {
+      const nb = this._getNativeBridge();
+      if (nb && typeof nb.setFullscreen === 'function' && typeof nb.isFullscreen === 'function') {
+        try {
+          const nextFs = !nb.isFullscreen();
+          nb.setFullscreen(nextFs);
+          this.btnFullscreen.classList.toggle('active', nextFs);
+          this.btnFullscreen.setAttribute('aria-pressed', String(nextFs));
+          setTimeout(() => {
+            if (!this.isOpen) return;
+            const ratio = this.maxScroll > 0 ? this.scrollY / this.maxScroll : 0;
+            this._recalcBounds();
+            this.setScrollY(ratio * this.maxScroll);
+          }, 160);
+        } catch (_) {
+          this.showToast('切换沉浸全屏失败');
+        }
+        return;
+      }
+
+      const fsEl = document.fullscreenElement || document.webkitFullscreenElement;
+      const target = this.overlay;
+      const reqFs = target.requestFullscreen || target.webkitRequestFullscreen;
+      const exitFs = document.exitFullscreen || document.webkitExitFullscreen;
+
+      if (!reqFs && !fsEl) {
+        this.showToast('当前浏览器不支持网页全屏，建议通过 HTTPS 添加到主屏幕全屏使用');
+        return;
+      }
+
+      try {
+        if (!fsEl) {
+          await Promise.resolve(reqFs.call(target));
+        } else if (exitFs) {
+          await Promise.resolve(exitFs.call(document));
+        }
+      } catch (_) {
+        this.showToast('当前浏览器拦截或不支持网页全屏，建议添加到主屏幕全屏使用');
+      }
+    }
+
+    _exitFullscreenIfNeeded() {
+      const nb = this._getNativeBridge();
+      if (nb && typeof nb.setFullscreen === 'function') {
+        try {
+          nb.setFullscreen(false);
+          this.btnFullscreen.classList.remove('active');
+          this.btnFullscreen.setAttribute('aria-pressed', 'false');
+        } catch (_) {}
+        return;
+      }
+      try {
+        const fsEl = document.fullscreenElement || document.webkitFullscreenElement;
+        const exitFs = document.exitFullscreen || document.webkitExitFullscreen;
+        if (fsEl && exitFs) {
+          Promise.resolve(exitFs.call(document)).catch(() => {});
+        }
+      } catch (_) {}
+    }
+  }
+
+  NS.PrompterEngine = PrompterEngine;
+})(window);

@@ -1,0 +1,31 @@
+# Android 构建产物与中间文件
+*.apk
+*.aab
+*.ap_
+*.dex
+*.class
+build/
+build-stage/
+gen/
+obj/
+dex/
+res_flat/
+
+# 签名密钥与本地凭据
+*.jks
+*.keystore
+*.p12
+*.dpapi
+.env
+.env.*
+
+# 操作系统与编辑器临时文件
+.DS_Store
+Thumbs.db
+Desktop.ini
+.vscode/
+.idea/
+*.swp
+*.swo
+*.tmp
+*.log

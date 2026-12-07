@@ -1,0 +1,2484 @@
+/* =========================================================
+   轻词提词器 LitePrompter - 主应用控制器
+   Web Locks 跨标签互斥持久化、writeToken 冲突校验、分离草稿与孤儿恢复
+   ========================================================= */
+(function (global) {
+  'use strict';
+
+  const NS = (global.LitePrompter = global.LitePrompter || {});
+  const MAX_IMPORT_BYTES = 2 * 1024 * 1024;
+  const EXPECTED_SW_VERSION = 'v1.4.3';
+
+  const state = {
+    scripts: [],
+    activeId: '',
+    editorScriptId: '',
+    editorBaseRev: 1,
+    editorWriteToken: '',
+    searchQuery: '',
+    settings: null,
+    dirtyIds: new Set(),
+    unpersistedIds: new Set(),  // 从未成功落盘的新建稿件
+    detachedDraftIds: new Set(), // 曾在库中但被另一标签页删除后转入独立草稿区的稿件（绝不按原 ID 自动复活）
+    unsavedDraftIds: new Set(),  // 独立草稿尚在防抖或写入失败（仅存在内存），退出页面前需提醒用户
+    editSeqs: new Map(),         // 每篇稿件递增的编辑序号，防止异步写盘回调误清期间新输入的 dirty 标记
+    lastPersistedSeqs: new Map(), // 记录最近一次成功落盘的编辑序号，防止滞后异步保存覆写较新同步刷盘正文
+    inFlightSaves: new Map(),    // 同稿并发保存串行链，防止同页两次排队保存互相误判跨标签冲突
+    corruptIds: [],
+    orphanCount: 0,
+    saveTimers: new Map(),
+    healthCheckTimer: null,
+    busyAction: false,
+    warnedOversizeIds: new Set(),
+    indexLocked: false,
+    conflictPromptOpen: false,
+    activeModal: null,
+    lastFocusedEl: null,
+    confirmCallback: null,
+    confirmCancelCallback: null
+  };
+
+  let prompter = null;
+  const dom = {};
+
+  function $(id) {
+    return document.getElementById(id);
+  }
+
+  function getNativeBridge() {
+    try {
+      const nb = global.LitePrompterNative;
+      if (nb && typeof nb.isNativeApp === 'function' && nb.isNativeApp()) {
+        return nb;
+      }
+    } catch (_) {}
+    return null;
+  }
+
+  function init() {
+    cacheDom();
+    state.settings = NS.Storage.loadSettings();
+
+    const loaded = NS.Storage.loadAll();
+    state.scripts = loaded.scripts;
+    state.indexLocked = Boolean(loaded.indexLocked);
+    state.corruptIds = Array.isArray(loaded.corruptIds) ? loaded.corruptIds : [];
+    state.orphanCount = Array.isArray(loaded.orphanScripts) ? loaded.orphanScripts.length : 0;
+
+    if (loaded.status === 'write_restricted' || loaded.status === 'storage_disabled') {
+      state.scripts.forEach((s) => state.unpersistedIds.add(s.id));
+    }
+
+    // 恢复此前保存在独立草稿区的分离草稿（绝不写回原索引 ID）
+    const savedDrafts = NS.Storage.loadDetachedDrafts();
+    let restoredDraftCount = 0;
+    if (savedDrafts.length > 0) {
+      const existingIds = new Set(state.scripts.map((s) => s.id));
+      savedDrafts.forEach((draft) => {
+        if (!existingIds.has(draft.id)) {
+          state.scripts.unshift(draft);
+          state.detachedDraftIds.add(draft.id);
+          state.dirtyIds.add(draft.id);
+          existingIds.add(draft.id);
+          restoredDraftCount += 1;
+        }
+      });
+    }
+
+    const savedActive = NS.Storage.getActiveId();
+    const exists = state.scripts.some((s) => s.id === savedActive);
+    state.activeId = exists ? savedActive : state.scripts[0].id;
+    NS.Storage.setActiveId(state.activeId);
+
+    prompter = new NS.PrompterEngine({
+      getSettings: () => state.settings,
+      updateSettings: (patch) => updateSettings(patch),
+      resetSettings: () => resetAllSettings(),
+      showToast: showToast,
+      onClose: () => {
+        syncQuickBar();
+        applyUiTheme(state.settings.uiTheme);
+      }
+    });
+
+    applyUiTheme(state.settings.uiTheme);
+    syncQuickBar();
+    syncStorageMaintenanceUi();
+    renderScriptList();
+    loadActiveScriptIntoEditor();
+    initResponsiveSidebar();
+    bindEvents();
+    updateEnvironmentBadge();
+    registerServiceWorker();
+
+    if (
+      loaded.status === 'storage_disabled' ||
+      loaded.status === 'corrupted' ||
+      loaded.status === 'partial_corrupted' ||
+      loaded.status === 'write_restricted'
+    ) {
+      setSaveStatus('error', loaded.status === 'storage_disabled' ? '存储受限' : state.indexLocked ? '索引已锁定' : '数据异常');
+      showToast(loaded.errorMessage);
+    } else if (restoredDraftCount > 0) {
+      showToast('已恢复 ' + restoredDraftCount + ' 份独立暂存草稿，可在顶部横幅点击「另存为新稿件」');
+    } else if (state.orphanCount > 0 && loaded.errorMessage) {
+      showToast(loaded.errorMessage);
+    }
+  }
+
+  function cacheDom() {
+    dom.studioView = $('studioView');
+    dom.prompterOverlay = $('prompterOverlay');
+    dom.sidebar = $('sidebar');
+    dom.sidebarBackdrop = $('sidebarBackdrop');
+    dom.btnToggleSidebar = $('btnToggleSidebar');
+    dom.saveStatus = $('saveStatus');
+    dom.envStatusBadge = $('envStatusBadge');
+
+    dom.btnQuickPaste = $('btnQuickPaste');
+    dom.btnImportExport = $('btnImportExport');
+    dom.btnThemeToggle = $('btnThemeToggle');
+    dom.iconSun = $('iconSun');
+    dom.iconMoon = $('iconMoon');
+    dom.btnShortcutsHelp = $('btnShortcutsHelp');
+    dom.btnStartPrompter = $('btnStartPrompter');
+
+    dom.btnNewScript = $('btnNewScript');
+    dom.btnPasteNewScript = $('btnPasteNewScript');
+    dom.searchInput = $('searchInput');
+    dom.scriptList = $('scriptList');
+    dom.librarySummary = $('librarySummary');
+
+    dom.editorPane = $('editorPane');
+    dom.dropOverlay = $('dropOverlay');
+    dom.detachedDraftBanner = $('detachedDraftBanner');
+    dom.btnSaveDetachedAsNew = $('btnSaveDetachedAsNew');
+    dom.btnDiscardDetached = $('btnDiscardDetached');
+    dom.titleInput = $('scriptTitleInput');
+    dom.contentInput = $('scriptContentInput');
+    dom.statChars = $('statChars');
+    dom.statDuration = $('statDuration');
+    dom.statChapters = $('statChapters');
+
+    dom.quickSpeed = $('quickSpeed');
+    dom.quickSpeedVal = $('quickSpeedVal');
+    dom.quickFontSize = $('quickFontSize');
+    dom.quickFontSizeVal = $('quickFontSizeVal');
+    dom.quickMirrorBtn = $('quickMirrorBtn');
+    dom.quickMirrorState = $('quickMirrorState');
+    dom.quickCountdownBtn = $('quickCountdownBtn');
+    dom.quickCountdownState = $('quickCountdownState');
+
+    dom.pasteModal = $('pasteModal');
+    dom.pasteModalHint = $('pasteModalHint');
+    dom.pasteTextarea = $('pasteTextarea');
+    dom.btnReadClipboardDirect = $('btnReadClipboardDirect');
+    dom.btnClearPasteArea = $('btnClearPasteArea');
+    dom.btnPasteAsNew = $('btnPasteAsNew');
+    dom.btnPasteReplace = $('btnPasteReplace');
+    dom.btnPasteAppend = $('btnPasteAppend');
+
+    dom.ioModal = $('ioModal');
+    dom.corruptRepairSection = $('corruptRepairSection');
+    dom.corruptRepairDesc = $('corruptRepairDesc');
+    dom.btnRepairIndex = $('btnRepairIndex');
+    dom.orphanRecoverSection = $('orphanRecoverSection');
+    dom.orphanRecoverDesc = $('orphanRecoverDesc');
+    dom.btnRecoverOrphans = $('btnRecoverOrphans');
+    dom.btnImportTextFile = $('btnImportTextFile');
+    dom.fileImportText = $('fileImportText');
+    dom.btnExportTxt = $('btnExportTxt');
+    dom.btnExportMd = $('btnExportMd');
+    dom.btnBackupJson = $('btnBackupJson');
+    dom.btnRestoreJson = $('btnRestoreJson');
+    dom.fileRestoreJson = $('fileRestoreJson');
+
+    dom.shortcutsModal = $('shortcutsModal');
+
+    dom.confirmModal = $('confirmModal');
+    dom.confirmTitle = $('confirmTitle');
+    dom.confirmMessage = $('confirmMessage');
+    dom.btnConfirmCancel = $('btnConfirmCancel');
+    dom.btnConfirmOk = $('btnConfirmOk');
+
+    dom.toastContainer = $('toastContainer');
+  }
+
+  function bindEvents() {
+    dom.btnToggleSidebar.addEventListener('click', toggleSidebar);
+    dom.sidebarBackdrop.addEventListener('click', () => setSidebarCollapsed(true));
+
+    dom.btnThemeToggle.addEventListener('click', () => {
+      const next = state.settings.uiTheme === 'dark' ? 'light' : 'dark';
+      updateSettings({ uiTheme: next });
+      applyUiTheme(next);
+    });
+
+    dom.btnStartPrompter.addEventListener('click', () => startPrompter());
+
+    dom.btnNewScript.addEventListener('click', async () => {
+      const created = await createAndSelectScript({ title: '未命名提词稿', content: '' });
+      if (created.conflict) return;
+      if (created.saved) {
+        dom.titleInput.focus();
+        dom.titleInput.select();
+        if (isNarrowScreen()) setSidebarCollapsed(true);
+        showToast('已新建稿件');
+      } else if (created.script) {
+        dom.titleInput.focus();
+        if (isNarrowScreen()) setSidebarCollapsed(true);
+      }
+    });
+
+    dom.btnPasteNewScript.addEventListener('click', handleDirectPasteNewScript);
+    dom.btnQuickPaste.addEventListener('click', openPasteModal);
+
+    dom.searchInput.addEventListener('input', () => {
+      state.searchQuery = dom.searchInput.value.trim().toLowerCase();
+      renderScriptList();
+    });
+
+    dom.titleInput.addEventListener('input', onEditorChanged);
+    dom.contentInput.addEventListener('input', onEditorChanged);
+
+    if (dom.btnSaveDetachedAsNew) {
+      dom.btnSaveDetachedAsNew.addEventListener('click', () => {
+        const sc = getActiveScript();
+        if (sc && state.detachedDraftIds.has(sc.id)) {
+          saveDetachedDraftAsNewScript(sc);
+        }
+      });
+    }
+    if (dom.btnDiscardDetached) {
+      dom.btnDiscardDetached.addEventListener('click', () => {
+        const sc = getActiveScript();
+        if (sc && state.detachedDraftIds.has(sc.id)) {
+          discardDetachedDraft(sc);
+        }
+      });
+    }
+
+    // 切后台时走 Web Locks 异步刷盘（绝不绕过锁）；浏览器关闭前若有未提交改动则提醒用户；
+    // 原生 Android 单 WebView 无多标签并发，退出/切后台时由原生桥调用 flushForNativeLifecycle
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'hidden') {
+        if (getNativeBridge()) {
+          flushAllDirtyScriptsSync();
+        } else {
+          flushAllDirtyScriptsLocked();
+        }
+      }
+    });
+    window.addEventListener('pagehide', () => {
+      if (getNativeBridge()) {
+        flushAllDirtyScriptsSync();
+      } else {
+        flushAllDirtyScriptsLocked();
+      }
+    });
+    window.addEventListener('beforeunload', (e) => {
+      if (getNativeBridge()) {
+        flushAllDirtyScriptsSync();
+        return;
+      }
+      if (hasPendingRegularDirty()) {
+        flushAllDirtyScriptsLocked();
+        e.preventDefault();
+        e.returnValue = '';
+      }
+    });
+
+    window.addEventListener('storage', handleCrossTabStorage);
+
+    document.querySelector('.editor-toolbar').addEventListener('click', (e) => {
+      const btn = e.target.closest('button[data-action]');
+      if (!btn) return;
+      handleToolbarAction(btn.dataset.action);
+    });
+
+    dom.quickSpeed.addEventListener('input', () => {
+      updateSettings({ speed: Number(dom.quickSpeed.value) });
+      syncQuickBar();
+    });
+    dom.quickFontSize.addEventListener('input', () => {
+      updateSettings({ fontSize: Number(dom.quickFontSize.value) });
+      syncQuickBar();
+    });
+    dom.quickMirrorBtn.addEventListener('click', () => {
+      const next = NS.Storage.toggleHorizontalMirrorMode(state.settings.mirror);
+      updateSettings({ mirror: next });
+      syncQuickBar();
+      showToast(next === 'horizontal' || next === 'both' ? '已开启水平镜像模式' : '已关闭水平镜像模式');
+    });
+    dom.quickCountdownBtn.addEventListener('click', () => {
+      const order = [0, 3, 5];
+      const idx = order.indexOf(Number(state.settings.countdown));
+      const next = order[(idx + 1) % order.length];
+      updateSettings({ countdown: next });
+      syncQuickBar();
+    });
+
+    let dragCounter = 0;
+    const hasFileDrag = (e) =>
+      e.dataTransfer && e.dataTransfer.types && Array.from(e.dataTransfer.types).includes('Files');
+
+    dom.editorPane.addEventListener('dragenter', (e) => {
+      if (!hasFileDrag(e)) return;
+      e.preventDefault();
+      dragCounter += 1;
+      dom.dropOverlay.hidden = false;
+    });
+    dom.editorPane.addEventListener('dragover', (e) => {
+      if (!hasFileDrag(e)) return;
+      e.preventDefault();
+    });
+    dom.editorPane.addEventListener('dragleave', (e) => {
+      if (dragCounter === 0) return;
+      if (!hasFileDrag(e) && dom.dropOverlay.hidden) return;
+      dragCounter = Math.max(0, dragCounter - 1);
+      if (dragCounter === 0) dom.dropOverlay.hidden = true;
+    });
+    dom.editorPane.addEventListener('drop', (e) => {
+      if (!hasFileDrag(e)) return;
+      e.preventDefault();
+      dragCounter = 0;
+      dom.dropOverlay.hidden = true;
+      const file = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
+      if (file) importLocalTextFile(file);
+    });
+
+    dom.btnReadClipboardDirect.addEventListener('click', async () => {
+      const res = await readClipboardTextSafe();
+      if (res.ok) {
+        dom.pasteTextarea.value = res.text;
+        showToast(res.text ? '已读取系统剪贴板' : '剪贴板当前为空');
+      } else {
+        showToast(res.reason || '请直接在下方输入框内长按粘贴或按 Ctrl+V');
+        dom.pasteTextarea.focus();
+      }
+    });
+    dom.btnClearPasteArea.addEventListener('click', () => {
+      dom.pasteTextarea.value = '';
+      dom.pasteTextarea.focus();
+    });
+    dom.btnPasteAsNew.addEventListener('click', () => applyPastedContent('new'));
+    dom.btnPasteReplace.addEventListener('click', () => applyPastedContent('replace'));
+    dom.btnPasteAppend.addEventListener('click', () => applyPastedContent('append'));
+
+    dom.btnImportExport.addEventListener('click', () => {
+      refreshHealthFlagsFromDisk();
+      syncStorageMaintenanceUi();
+      openModal(dom.ioModal);
+    });
+    if (dom.btnRepairIndex) {
+      dom.btnRepairIndex.addEventListener('click', handleRepairCorruptedIndex);
+    }
+    if (dom.btnRecoverOrphans) {
+      dom.btnRecoverOrphans.addEventListener('click', handleRecoverOrphans);
+    }
+    dom.btnImportTextFile.addEventListener('click', () => dom.fileImportText.click());
+    dom.fileImportText.addEventListener('change', () => {
+      const file = dom.fileImportText.files && dom.fileImportText.files[0];
+      if (file) importLocalTextFile(file);
+      dom.fileImportText.value = '';
+    });
+    dom.btnExportTxt.addEventListener('click', () => exportCurrentScript('txt'));
+    dom.btnExportMd.addEventListener('click', () => exportCurrentScript('md'));
+    dom.btnBackupJson.addEventListener('click', exportFullBackup);
+    dom.btnRestoreJson.addEventListener('click', () => dom.fileRestoreJson.click());
+    dom.fileRestoreJson.addEventListener('change', () => {
+      const file = dom.fileRestoreJson.files && dom.fileRestoreJson.files[0];
+      if (file) restoreBackupFile(file);
+      dom.fileRestoreJson.value = '';
+    });
+
+    dom.btnShortcutsHelp.addEventListener('click', () => openModal(dom.shortcutsModal));
+
+    document.querySelectorAll('.modal-close').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const target = $(btn.dataset.close);
+        if (target) closeModal(target, { asCancel: true });
+      });
+    });
+
+    [dom.pasteModal, dom.ioModal, dom.shortcutsModal, dom.confirmModal].forEach((backdrop) => {
+      backdrop.addEventListener('click', (e) => {
+        if (e.target === backdrop) closeModal(backdrop, { asCancel: true });
+      });
+    });
+
+    dom.btnConfirmCancel.addEventListener('click', () => {
+      closeModal(dom.confirmModal, { asCancel: true });
+    });
+    dom.btnConfirmOk.addEventListener('click', () => {
+      const okCb = state.confirmCallback;
+      state.confirmCallback = null;
+      state.confirmCancelCallback = null;
+      closeModal(dom.confirmModal, { asCancel: false });
+      if (typeof okCb === 'function') okCb();
+    });
+
+    document.addEventListener('keydown', (e) => {
+      if (state.activeModal) {
+        if (e.key === 'Escape') {
+          e.preventDefault();
+          closeModal(state.activeModal, { asCancel: true });
+          return;
+        }
+        if (e.key === 'Tab') {
+          trapModalTab(e, state.activeModal);
+        }
+        return;
+      }
+
+      if (prompter && prompter.isOpen) return;
+
+      if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+        e.preventDefault();
+        startPrompter();
+      }
+    });
+  }
+
+  /* ==================== 保存状态、健康检查与统一解锁 ==================== */
+  function setSaveStatus(mode, text) {
+    dom.saveStatus.textContent = text;
+    dom.saveStatus.classList.toggle('is-saving', mode === 'saving');
+    dom.saveStatus.classList.toggle('is-error', mode === 'error');
+  }
+
+  function refreshHealthFlagsFromDisk() {
+    const health = NS.Storage.inspectStorageHealth();
+    state.corruptIds = health.corruptIds || [];
+    state.orphanCount = (health.orphanScripts || []).length;
+    if (health.healthy && state.indexLocked) {
+      state.indexLocked = false;
+    }
+  }
+
+  function syncStorageMaintenanceUi() {
+    if (dom.corruptRepairSection) {
+      const showRepair = state.indexLocked || state.corruptIds.length > 0;
+      dom.corruptRepairSection.hidden = !showRepair;
+      if (dom.corruptRepairDesc) {
+        dom.corruptRepairDesc.textContent = state.indexLocked
+          ? '检测到原有本地索引损坏，当前处于防覆盖保护状态。建议先导出当前抢救的文稿，再点击下方按钮备份原损坏数据并重建索引。'
+          : '检测到 ' + state.corruptIds.length + ' 篇稿件条目损坏，可直接导入含同 ID 的有效备份自动修复，或点击下方按钮清理异常索引条目。';
+      }
+    }
+    if (dom.orphanRecoverSection) {
+      dom.orphanRecoverSection.hidden = state.indexLocked || state.orphanCount === 0;
+      if (dom.orphanRecoverDesc && state.orphanCount > 0) {
+        dom.orphanRecoverDesc.textContent =
+          '检测到 ' + state.orphanCount + ' 篇本地存储中未加入目录的孤儿稿件，点击即可安全找回至左侧列表。';
+      }
+    }
+  }
+
+  function formatWriteError(errCode, extra) {
+    if (errCode === 'content_too_large') {
+      return '单篇正文超过 50 万字符上限，未能自动保存，请拆分文稿或先导出备份';
+    }
+    if (errCode === 'quota_exceeded') return '本地存储空间已满，请删除旧稿件或导出备份后重试';
+    if (errCode === 'storage_disabled') return '浏览器禁止了本地存储写入，当前修改仅暂存在内存中';
+    if (errCode === 'corrupted_index_locked') {
+      return '原有本地索引已损坏且受保护，请在右上角「导入/导出」中修复索引或恢复备份';
+    }
+    if (errCode === 'already_repaired') return '另一标签页已修复索引，当前列表已同步';
+    if (extra && extra.rollbackIncomplete) {
+      return '写入失败且有 ' + (extra.rollbackFailedIds ? extra.rollbackFailedIds.length : 1) + ' 条原记录未能完全回滚，请立即导出当前文稿备份';
+    }
+    return '本地保存失败，请及时导出文稿以防丢失';
+  }
+
+  /**
+   * 统一解锁重建后的状态清理与同步（独立修复入口和备份恢复解锁共用，避免遗留未落盘标记）
+   */
+  function finalizeIndexUnlock(persistedIds) {
+    state.indexLocked = false;
+    state.corruptIds = [];
+    const persistedSet = new Set(persistedIds || []);
+
+    state.scripts.forEach((sc) => {
+      if (persistedSet.has(sc.id)) {
+        const fresh = NS.Storage.readScriptById(sc.id);
+        if (fresh) Object.assign(sc, fresh);
+        state.dirtyIds.delete(sc.id);
+        state.unpersistedIds.delete(sc.id);
+        state.detachedDraftIds.delete(sc.id);
+      }
+    });
+
+    const active = getActiveScript();
+    if (active) {
+      state.activeId = active.id;
+      state.editorScriptId = active.id;
+      state.editorBaseRev = active.rev;
+      state.editorWriteToken = active.writeToken || '';
+      NS.Storage.setActiveId(active.id);
+    }
+
+    refreshHealthFlagsFromDisk();
+    syncStorageMaintenanceUi();
+    renderScriptList();
+  }
+
+  function handleRepairCorruptedIndex() {
+    if (state.activeModal === dom.ioModal) {
+      closeModal(dom.ioModal, { asCancel: false });
+    }
+    // 修复索引时排除已远端删除的分离草稿，避免按原 ID 复活
+    const repairable = state.scripts.filter((s) => !state.detachedDraftIds.has(s.id));
+    openConfirm(
+      '备份原异常数据并重建索引',
+      '系统将先校验并留存原损坏数据的只读备份，再用当前页面内的 ' + repairable.length + ' 篇有效稿件重建本地索引。是否继续？',
+      async () => {
+        const res = await NS.Storage.repairCorruptedIndexLocked(repairable);
+        if (res.alreadyRepaired) {
+          const reloaded = NS.Storage.loadAll();
+          state.scripts = reloaded.scripts;
+          state.indexLocked = Boolean(reloaded.indexLocked);
+          finalizeIndexUnlock(state.scripts.map((s) => s.id));
+          loadActiveScriptIntoEditor();
+          setSaveStatus('saved', '已同步正常索引');
+          showToast('另一标签页已修复本地索引，本页已自动同步');
+          return;
+        }
+        if (res.ok) {
+          finalizeIndexUnlock(res.indexedIds);
+          setSaveStatus('saved', '已修复并保存');
+          showToast('本地索引已重建，共保存 ' + res.savedCount + ' 篇稿件');
+        } else {
+          showToast(formatWriteError(res.error, res));
+        }
+      }
+    );
+  }
+
+  async function handleRecoverOrphans() {
+    const res = await NS.Storage.recoverOrphanScriptsLocked();
+    if (!res.ok) {
+      showToast(formatWriteError(res.error));
+      return;
+    }
+    const localIds = new Set(state.scripts.map((s) => s.id));
+    let added = 0;
+    (res.recovered || []).forEach((sc) => {
+      if (!localIds.has(sc.id)) {
+        state.scripts.push(sc);
+        localIds.add(sc.id);
+        added += 1;
+      }
+    });
+    state.orphanCount = 0;
+    syncStorageMaintenanceUi();
+    renderScriptList();
+    if (state.activeModal === dom.ioModal) closeModal(dom.ioModal, { asCancel: false });
+    showToast(added > 0 ? '已成功找回 ' + added + ' 篇未索引稿件' : '未发现可新增找回的孤儿稿件');
+  }
+
+  /* ==================== 响应式侧边栏 ==================== */
+  function isNarrowScreen() {
+    return window.innerWidth <= 900;
+  }
+
+  function initResponsiveSidebar() {
+    setSidebarCollapsed(isNarrowScreen());
+    window.addEventListener('resize', () => {
+      const collapsed = dom.studioView.classList.contains('sidebar-collapsed');
+      dom.sidebarBackdrop.hidden = !isNarrowScreen() || collapsed;
+      dom.sidebar.inert = collapsed;
+      dom.sidebar.setAttribute('aria-hidden', String(collapsed));
+    });
+  }
+
+  function toggleSidebar() {
+    const collapsed = dom.studioView.classList.contains('sidebar-collapsed');
+    setSidebarCollapsed(!collapsed);
+  }
+
+  function setSidebarCollapsed(collapsed) {
+    dom.studioView.classList.toggle('sidebar-collapsed', collapsed);
+    dom.sidebarBackdrop.hidden = collapsed || !isNarrowScreen();
+    dom.sidebar.inert = Boolean(collapsed);
+    dom.sidebar.setAttribute('aria-hidden', String(Boolean(collapsed)));
+    if (collapsed && dom.sidebar.contains(document.activeElement)) {
+      document.activeElement.blur();
+    }
+  }
+
+  /* ==================== 主题与设置 ==================== */
+  function applyUiTheme(theme) {
+    const isLight = theme === 'light';
+    document.documentElement.setAttribute('data-theme', isLight ? 'light' : 'dark');
+    dom.iconSun.classList.toggle('is-hidden', isLight);
+    dom.iconMoon.classList.toggle('is-hidden', !isLight);
+    if (isLight) {
+      dom.iconSun.setAttribute('hidden', '');
+      dom.iconMoon.removeAttribute('hidden');
+    } else {
+      dom.iconSun.removeAttribute('hidden');
+      dom.iconMoon.setAttribute('hidden', '');
+    }
+    const metaTheme = document.querySelector('meta[name="theme-color"]');
+    if (metaTheme) {
+      metaTheme.setAttribute('content', isLight ? '#ffffff' : '#090b0e');
+    }
+    const nb = getNativeBridge();
+    if (nb && typeof nb.setStatusBarTheme === 'function') {
+      try {
+        nb.setStatusBarTheme(isLight);
+      } catch (_) {}
+    }
+  }
+
+  function updateSettings(patch) {
+    state.settings = NS.Storage.sanitizeSettings(Object.assign({}, state.settings, patch));
+    const res = NS.Storage.saveSettings(state.settings);
+    if (!res.ok) {
+      showToast(formatWriteError(res.error));
+    }
+    return res.ok;
+  }
+
+  function resetAllSettings() {
+    const keepUiTheme = state.settings.uiTheme;
+    state.settings = NS.Storage.sanitizeSettings(
+      Object.assign({}, NS.Storage.DEFAULT_SETTINGS, { uiTheme: keepUiTheme })
+    );
+    const res = NS.Storage.saveSettings(state.settings);
+    if (!res.ok) showToast(formatWriteError(res.error));
+    syncQuickBar();
+  }
+
+  function syncQuickBar() {
+    const s = state.settings;
+    dom.quickSpeed.value = String(s.speed);
+    dom.quickSpeedVal.textContent = Number(s.speed).toFixed(1);
+    dom.quickFontSize.value = String(s.fontSize);
+    dom.quickFontSizeVal.textContent = s.fontSize + 'px';
+
+    const mirrored = s.mirror === 'horizontal' || s.mirror === 'both';
+    dom.quickMirrorBtn.classList.toggle('active', mirrored);
+    dom.quickMirrorState.textContent = mirrored ? '开' : '关';
+
+    const cd = Number(s.countdown) || 0;
+    dom.quickCountdownBtn.classList.toggle('active', cd > 0);
+    dom.quickCountdownState.textContent = cd > 0 ? cd + '秒' : '关闭';
+  }
+
+  /* ==================== 稿件管理、互斥锁持久化与冲突协调 ==================== */
+  function getActiveScript() {
+    return state.scripts.find((s) => s.id === state.activeId) || state.scripts[0];
+  }
+
+  function getEditSeq(scriptId) {
+    return state.editSeqs.get(scriptId) || 0;
+  }
+
+  function bumpEditSeq(scriptId) {
+    const next = getEditSeq(scriptId) + 1;
+    state.editSeqs.set(scriptId, next);
+    return next;
+  }
+
+  function hasPendingRegularDirty() {
+    if (state.unsavedDraftIds.size > 0) return true;
+    for (const id of state.dirtyIds) {
+      if (!state.detachedDraftIds.has(id)) return true;
+    }
+    return false;
+  }
+
+  function persistDetachedDraftNow(script) {
+    if (!script) return { ok: false, error: 'invalid_script' };
+    const snapSeq = getEditSeq(script.id);
+    const res = NS.Storage.saveDetachedDraft(script);
+    if (res.ok && getEditSeq(script.id) === snapSeq) {
+      state.unsavedDraftIds.delete(script.id);
+    } else {
+      state.unsavedDraftIds.add(script.id);
+    }
+    if (script.id === state.activeId && state.detachedDraftIds.has(script.id)) {
+      setSaveStatus('error', res.ok ? '已暂存草稿区' : res.error === 'content_too_large' ? '超出 50 万字上限' : '草稿仅内存');
+    }
+    return res;
+  }
+
+  function scheduleDetachedDraftSave(script) {
+    const targetId = script.id;
+    cancelScriptSaveTimer(targetId);
+    state.unsavedDraftIds.add(targetId);
+    const timer = setTimeout(() => {
+      state.saveTimers.delete(targetId);
+      if (state.detachedDraftIds.has(targetId)) {
+        persistDetachedDraftNow(script);
+      }
+    }, 280);
+    state.saveTimers.set(targetId, timer);
+  }
+
+  function syncDetachedDraftBanner() {
+    if (!dom.detachedDraftBanner) return;
+    const sc = getActiveScript();
+    const show = Boolean(sc && state.detachedDraftIds.has(sc.id));
+    dom.detachedDraftBanner.hidden = !show;
+  }
+
+  function cancelScriptSaveTimer(scriptId) {
+    const timer = state.saveTimers.get(scriptId);
+    if (timer) {
+      clearTimeout(timer);
+      state.saveTimers.delete(scriptId);
+    }
+  }
+
+  function scheduleScriptSave(script) {
+    const targetId = script.id;
+    cancelScriptSaveTimer(targetId);
+    const timer = setTimeout(() => {
+      state.saveTimers.delete(targetId);
+      persistScript(script);
+    }, 280);
+    state.saveTimers.set(targetId, timer);
+  }
+
+  async function saveDetachedDraftAsNewScript(localScript) {
+    if (!localScript) return { ok: false };
+    if (state.busyAction) {
+      showToast('正在保存处理中，请稍候…');
+      return { ok: false, busy: true };
+    }
+    state.busyAction = true;
+    try {
+      const oldId = localScript.id;
+      cancelScriptSaveTimer(oldId);
+      const startSeq = getEditSeq(oldId);
+      const newCopy = NS.Storage.createScript({
+        title: localScript.title || '未命名提词稿',
+        content: localScript.content,
+        pinned: localScript.pinned
+      });
+      const res = await NS.Storage.saveScriptItemLocked(newCopy, { force: true, keepRev: true });
+      if (res.ok) {
+        NS.Storage.removeDetachedDraft(oldId);
+        const savedScript = res.script;
+        const editedDuringSave = getEditSeq(oldId) !== startSeq;
+        // 若另存等待期间用户继续输入了新内容，无缝延续到新稿件并立即触发补存，绝不丢失击键
+        if (editedDuringSave) {
+          savedScript.title = localScript.title;
+          savedScript.content = localScript.content;
+          savedScript.updatedAt = Date.now();
+        }
+
+        const idx = state.scripts.findIndex((s) => s.id === oldId);
+        if (idx >= 0) state.scripts[idx] = savedScript;
+        else state.scripts.unshift(savedScript);
+
+        state.dirtyIds.delete(oldId);
+        state.unpersistedIds.delete(oldId);
+        state.detachedDraftIds.delete(oldId);
+        state.unsavedDraftIds.delete(oldId);
+        state.editSeqs.delete(oldId);
+        state.lastPersistedSeqs.delete(oldId);
+
+        if (editedDuringSave) {
+          bumpEditSeq(savedScript.id);
+          state.dirtyIds.add(savedScript.id);
+        }
+
+        if (state.activeId === oldId) {
+          state.activeId = savedScript.id;
+          NS.Storage.setActiveId(state.activeId);
+          if (editedDuringSave) {
+            state.editorScriptId = savedScript.id;
+            state.editorBaseRev = savedScript.rev;
+            state.editorWriteToken = savedScript.writeToken || '';
+            updateEditorStats(savedScript.content);
+          } else {
+            loadActiveScriptIntoEditor();
+          }
+        }
+        renderScriptList();
+        syncDetachedDraftBanner();
+
+        if (editedDuringSave) {
+          setSaveStatus('saving', '同步新输入…');
+          scheduleScriptSave(savedScript);
+          showToast('已另存为新稿件，正在同步刚输入的内容');
+        } else {
+          setSaveStatus('saved', '已另存为新稿件');
+          showToast('已将本地草稿另存为新稿件');
+        }
+        return { ok: true, script: savedScript };
+      }
+      state.dirtyIds.add(oldId);
+      state.detachedDraftIds.add(oldId);
+      persistDetachedDraftNow(localScript);
+      syncDetachedDraftBanner();
+      showToast(formatWriteError(res.error, res));
+      return { ok: false, error: res.error };
+    } finally {
+      state.busyAction = false;
+    }
+  }
+
+  function discardDetachedDraft(localScript) {
+    if (!localScript) return;
+    const oldId = localScript.id;
+    openConfirm(
+      '放弃独立暂存草稿',
+      '确定永久放弃草稿「' + (localScript.title || '未命名提词稿') + '」吗？此操作无法撤销。',
+      async () => {
+        cancelScriptSaveTimer(oldId);
+        NS.Storage.removeDetachedDraft(oldId);
+        state.dirtyIds.delete(oldId);
+        state.unpersistedIds.delete(oldId);
+        state.detachedDraftIds.delete(oldId);
+        state.unsavedDraftIds.delete(oldId);
+        state.editSeqs.delete(oldId);
+        state.lastPersistedSeqs.delete(oldId);
+        const curIdx = state.scripts.findIndex((s) => s.id === oldId);
+        if (curIdx >= 0) state.scripts.splice(curIdx, 1);
+        await ensureNonEmptyLibraryAfterRemoval(oldId);
+        syncDetachedDraftBanner();
+        showToast('已放弃该独立草稿');
+      }
+    );
+  }
+
+  async function createAndSelectScript(opts) {
+    if (state.busyAction) {
+      showToast('正在保存处理中，请稍候…');
+      return { script: null, saved: false, busy: true };
+    }
+    state.busyAction = true;
+    try {
+      const flushRes = await flushPendingSave(state.activeId);
+      if (flushRes.conflict || flushRes.deletedRemotely || state.conflictPromptOpen) {
+        return { script: null, saved: false, conflict: true };
+      }
+
+      const item = NS.Storage.createScript(opts);
+      let saveRes;
+      if (state.indexLocked) {
+        saveRes = { ok: false, error: 'corrupted_index_locked' };
+      } else {
+        saveRes = await NS.Storage.saveScriptItemLocked(item, { force: true, keepRev: true });
+      }
+
+      if (!saveRes.ok) {
+        state.dirtyIds.add(item.id);
+        state.unpersistedIds.add(item.id);
+        setSaveStatus('error', state.indexLocked ? '索引已锁定' : '未保存（仅内存）');
+        showToast(formatWriteError(saveRes.error, saveRes));
+      } else {
+        setSaveStatus(state.dirtyIds.size > 0 ? 'error' : 'saved', state.dirtyIds.size > 0 ? '部分未保存' : '已本地保存');
+      }
+
+      const finalScript = saveRes.ok ? saveRes.script : item;
+      state.scripts.unshift(finalScript);
+      state.activeId = finalScript.id;
+      NS.Storage.setActiveId(state.activeId);
+      renderScriptList();
+      loadActiveScriptIntoEditor();
+      return { script: finalScript, saved: saveRes.ok, error: saveRes.error, conflict: false };
+    } finally {
+      state.busyAction = false;
+    }
+  }
+
+  function loadActiveScriptIntoEditor() {
+    const script = getActiveScript();
+    if (!script) return;
+    dom.titleInput.value = script.title;
+    dom.contentInput.value = script.content;
+    state.editorScriptId = script.id;
+    state.editorBaseRev = script.rev;
+    state.editorWriteToken = script.writeToken || '';
+    updateEditorStats(script.content);
+    syncDetachedDraftBanner();
+
+    if (state.indexLocked) {
+      setSaveStatus('error', '索引已锁定');
+    } else if (state.detachedDraftIds.has(script.id)) {
+      setSaveStatus('error', state.unsavedDraftIds.has(script.id) ? '草稿仅内存' : '已暂存草稿区');
+    } else if (script.content.length > NS.Storage.MAX_SCRIPT_CONTENT_LEN) {
+      setSaveStatus('error', '超出 50 万字上限');
+    } else if (state.dirtyIds.has(script.id)) {
+      setSaveStatus('error', '未保存（待重试）');
+    } else if (state.dirtyIds.size === 0) {
+      setSaveStatus('saved', '已本地保存');
+    }
+  }
+
+  function onEditorChanged() {
+    const script = getActiveScript();
+    if (!script) return;
+    const targetId = script.id;
+    script.title = dom.titleInput.value;
+    script.content = dom.contentInput.value;
+    script.updatedAt = Date.now();
+    bumpEditSeq(targetId);
+    state.dirtyIds.add(targetId);
+
+    updateEditorStats(script.content);
+    updateActiveCardDom(script, { reorder: false });
+
+    // 超出 50 万字符上限时立即提示，绝不静默截断
+    if (script.content.length > NS.Storage.MAX_SCRIPT_CONTENT_LEN) {
+      cancelScriptSaveTimer(targetId);
+      if (state.detachedDraftIds.has(targetId)) {
+        state.unsavedDraftIds.add(targetId);
+      }
+      setSaveStatus('error', '超出 50 万字上限');
+      if (!state.warnedOversizeIds.has(targetId)) {
+        state.warnedOversizeIds.add(targetId);
+        showToast(formatWriteError('content_too_large'));
+      }
+      return;
+    }
+    state.warnedOversizeIds.delete(targetId);
+
+    // 若是已被远端删除的分离草稿，按 280ms 防抖持久化到独立草稿单键（绝不复活原 ID）
+    if (state.detachedDraftIds.has(targetId)) {
+      syncDetachedDraftBanner();
+      setSaveStatus('saving', '暂存草稿中…');
+      scheduleDetachedDraftSave(script);
+      return;
+    }
+
+    setSaveStatus('saving', '保存中…');
+    scheduleScriptSave(script);
+  }
+
+  async function flushPendingSave(targetId) {
+    const id = targetId || state.activeId;
+    if (!id) return { ok: true };
+    cancelScriptSaveTimer(id);
+    if (state.detachedDraftIds.has(id)) {
+      const sc = state.scripts.find((s) => s.id === id);
+      if (sc) persistDetachedDraftNow(sc);
+      return { ok: false, detached: true };
+    }
+    // 若当前已有同稿在途保存，先等待其完成后再决定是否还需落盘新编辑
+    const existingFlight = state.inFlightSaves.get(id);
+    if (existingFlight) {
+      await existingFlight.catch(() => {});
+    }
+    if (!state.dirtyIds.has(id)) return { ok: true };
+    const script = state.scripts.find((s) => s.id === id);
+    if (!script) {
+      state.dirtyIds.delete(id);
+      state.unpersistedIds.delete(id);
+      return { ok: true };
+    }
+    return persistScript(script);
+  }
+
+  async function flushAllDirtyScriptsLocked() {
+    const ids = Array.from(state.dirtyIds);
+    for (let i = 0; i < ids.length; i++) {
+      const id = ids[i];
+      if (state.detachedDraftIds.has(id)) {
+        cancelScriptSaveTimer(id);
+        const sc = state.scripts.find((s) => s.id === id);
+        if (sc) persistDetachedDraftNow(sc);
+        continue;
+      }
+      if (state.indexLocked) continue;
+      await flushPendingSave(id);
+    }
+  }
+
+  // 仅供 Android 单 WebView 生命周期退出/切后台同步兜底使用（单实例无跨标签并发）
+  function flushAllDirtyScriptsSync() {
+    const ids = Array.from(state.dirtyIds);
+    for (let i = 0; i < ids.length; i++) {
+      const id = ids[i];
+      cancelScriptSaveTimer(id);
+      const sc = state.scripts.find((s) => s.id === id);
+      if (!sc) continue;
+      if (state.detachedDraftIds.has(id)) {
+        persistDetachedDraftNow(sc);
+        continue;
+      }
+      if (state.indexLocked) continue;
+      const snapSeq = getEditSeq(id);
+      const isUnpersisted = state.unpersistedIds.has(id);
+      const res = NS.Storage.saveScriptItem(sc, {
+        expectedRev: id === state.editorScriptId ? state.editorBaseRev : sc.rev,
+        expectedWriteToken: id === state.editorScriptId ? state.editorWriteToken : sc.writeToken,
+        requireExistsInIndex: !isUnpersisted
+      });
+      if (res.ok) {
+        sc.rev = res.script.rev;
+        sc.writeToken = res.script.writeToken;
+        if (id === state.editorScriptId) {
+          state.editorBaseRev = res.script.rev;
+          state.editorWriteToken = res.script.writeToken;
+        }
+        state.lastPersistedSeqs.set(id, snapSeq);
+        if (getEditSeq(id) === snapSeq) {
+          state.dirtyIds.delete(id);
+        }
+        state.unpersistedIds.delete(id);
+      }
+    }
+  }
+
+  async function persistScript(script, opts) {
+    const options = opts || {};
+    const targetId = script.id;
+    if (state.indexLocked && !options.allowOverwriteCorruptIndex) {
+      setSaveStatus('error', '索引已锁定');
+      showToast(formatWriteError('corrupted_index_locked'));
+      return { ok: false, error: 'corrupted_index_locked' };
+    }
+
+    // 若为远端已删除后暂存的分离草稿，转入独立草稿区保存并提示另存，绝不按原 ID 写回
+    if (state.detachedDraftIds.has(targetId) && !options.saveAsNewCopy) {
+      persistDetachedDraftNow(script);
+      syncDetachedDraftBanner();
+      promptRemoteDeletionRecovery(script);
+      return { ok: false, deletedRemotely: true };
+    }
+
+    // 按稿件 ID 串行排队；进入互斥锁后原子捕获当前最新正文快照、editSeq 与版本号，
+    // 既杜绝同页排队假冲突，也彻底根治 Android 切后台同步刷盘后被滞后旧快照覆写！
+    const prevFlight = state.inFlightSaves.get(targetId) || Promise.resolve();
+    const runTask = async () => {
+      if (state.detachedDraftIds.has(targetId) && !options.saveAsNewCopy) {
+        persistDetachedDraftNow(script);
+        syncDetachedDraftBanner();
+        return { ok: false, deletedRemotely: true };
+      }
+
+      let snapSeq = 0;
+      const res = await NS.Storage.withStoreLock(() => {
+        if (!state.scripts.includes(script)) {
+          return { ok: true, skippedRemoved: true };
+        }
+        snapSeq = getEditSeq(targetId);
+        const alreadyPersisted =
+          !options.force &&
+          typeof options.expectedRev !== 'number' &&
+          !state.dirtyIds.has(targetId) &&
+          (state.lastPersistedSeqs.get(targetId) || 0) >= snapSeq;
+        if (alreadyPersisted) {
+          return { ok: true, alreadyPersisted: true };
+        }
+
+        const snapPayload = {
+          id: script.id,
+          title: script.title,
+          content: script.content,
+          pinned: script.pinned,
+          createdAt: script.createdAt,
+          updatedAt: script.updatedAt,
+          rev: script.rev,
+          writeToken: script.writeToken
+        };
+
+        const isUnpersisted = state.unpersistedIds.has(targetId);
+        const expectedRev =
+          typeof options.expectedRev === 'number'
+            ? options.expectedRev
+            : targetId === state.editorScriptId
+              ? state.editorBaseRev
+              : script.rev;
+
+        const expectedWriteToken =
+          typeof options.expectedWriteToken === 'string'
+            ? options.expectedWriteToken
+            : targetId === state.editorScriptId
+              ? state.editorWriteToken
+              : script.writeToken;
+
+        const requireExists =
+          typeof options.requireExistsInIndex === 'boolean'
+            ? options.requireExistsInIndex
+            : !isUnpersisted;
+
+        return NS.Storage.saveScriptItem(snapPayload, {
+          expectedRev: expectedRev,
+          expectedWriteToken: expectedWriteToken,
+          force: Boolean(options.force),
+          requireExistsInIndex: requireExists,
+          allowOverwriteCorruptIndex: Boolean(options.allowOverwriteCorruptIndex)
+        });
+      });
+
+      if (res.skippedRemoved || res.alreadyPersisted) {
+        return { ok: true };
+      }
+
+      if (res.ok) {
+        script.rev = res.script.rev;
+        script.writeToken = res.script.writeToken;
+        if (targetId === state.editorScriptId) {
+          state.editorBaseRev = res.script.rev;
+          state.editorWriteToken = res.script.writeToken;
+        }
+        state.lastPersistedSeqs.set(targetId, snapSeq);
+        state.unpersistedIds.delete(targetId);
+        state.detachedDraftIds.delete(targetId);
+        state.unsavedDraftIds.delete(targetId);
+
+        // 仅当写盘期间没有产生新的本地编辑时才清除 dirtyIds，避免丢失新输入文字
+        if (getEditSeq(targetId) === snapSeq) {
+          state.dirtyIds.delete(targetId);
+          setSaveStatus(state.dirtyIds.size > 0 ? 'error' : 'saved', state.dirtyIds.size > 0 ? '部分未保存' : '已本地保存');
+        } else {
+          state.dirtyIds.add(targetId);
+          setSaveStatus('saving', '保存中…');
+          scheduleScriptSave(script);
+        }
+        updateActiveCardDom(script, { reorder: true });
+        return { ok: true };
+      }
+
+      if (res.deletedRemotely) {
+        state.detachedDraftIds.add(targetId);
+        persistDetachedDraftNow(script);
+        syncDetachedDraftBanner();
+        setSaveStatus('error', '远端已删除');
+        promptRemoteDeletionRecovery(script);
+        return { ok: false, deletedRemotely: true };
+      }
+
+      if (res.conflict && res.latest) {
+        setSaveStatus('error', '存在版本冲突');
+        promptVersionConflict(script, res.latest);
+        return { ok: false, conflict: true };
+      }
+
+      setSaveStatus('error', res.error === 'content_too_large' ? '超出 50 万字上限' : '保存失败');
+      showToast(formatWriteError(res.error, res));
+      return { ok: false, error: res.error };
+    };
+
+    const flight = prevFlight.then(runTask, runTask);
+    state.inFlightSaves.set(targetId, flight);
+    try {
+      return await flight;
+    } finally {
+      if (state.inFlightSaves.get(targetId) === flight) {
+        state.inFlightSaves.delete(targetId);
+      }
+    }
+  }
+
+  function promptVersionConflict(localScript, latestScript) {
+    if (state.conflictPromptOpen) return;
+    state.conflictPromptOpen = true;
+    openConfirm(
+      '检测到多标签页编辑冲突',
+      '稿件「' + (localScript.title || '未命名提词稿') + '」在另一个标签页已被更新。点击「确认」将以当前页面编辑内容覆盖保存；点击「取消」则加载另一标签页的最新版本。',
+      () => {
+        state.conflictPromptOpen = false;
+        persistScript(localScript, { force: true });
+      },
+      () => {
+        state.conflictPromptOpen = false;
+        const fresh = NS.Storage.readScriptById(localScript.id) || latestScript;
+        Object.assign(localScript, fresh);
+        state.dirtyIds.delete(localScript.id);
+        state.unpersistedIds.delete(localScript.id);
+        cancelScriptSaveTimer(localScript.id);
+        if (localScript.id === state.activeId) {
+          loadActiveScriptIntoEditor();
+        }
+        renderScriptList();
+        setSaveStatus('saved', '已同步最新版本');
+        showToast('已加载另一标签页的最新内容');
+      }
+    );
+  }
+
+  function promptRemoteDeletionRecovery(localScript) {
+    if (state.conflictPromptOpen) return;
+    state.conflictPromptOpen = true;
+    openConfirm(
+      '当前稿件已在另一标签页被删除',
+      '您正在编辑的「' + (localScript.title || '未命名提词稿') + '」在另一个标签页已被删除。点击「确认」以新稿件副本另存到本地库（不复活原 ID）；点击「取消」将自动转存到独立本地草稿区，可随时在顶部横幅一键另存。',
+      async () => {
+        state.conflictPromptOpen = false;
+        await saveDetachedDraftAsNewScript(localScript);
+      },
+      () => {
+        // 取消/关闭转入独立本地草稿区持久化保存，不复活原 ID 也不怕关页丢失
+        state.conflictPromptOpen = false;
+        state.dirtyIds.add(localScript.id);
+        state.detachedDraftIds.add(localScript.id);
+        const saved = persistDetachedDraftNow(localScript);
+        syncDetachedDraftBanner();
+        showToast(saved.ok ? '已转存到独立本地草稿区，可随时在顶部点击「另存为新稿件」' : '草稿仅暂存于内存，建议尽快另存或导出');
+      }
+    );
+  }
+
+  function handleCrossTabStorage(e) {
+    if (!e) return;
+
+    // 处理另一标签页调用 localStorage.clear()（e.key === null）
+    if (e.key === null) {
+      const preserved = state.scripts.filter(
+        (s) => state.dirtyIds.has(s.id) || state.unpersistedIds.has(s.id) || state.detachedDraftIds.has(s.id)
+      );
+      preserved.forEach((s) => state.detachedDraftIds.add(s.id));
+      const reloaded = NS.Storage.loadAll();
+      // loadAll 播种完成后立刻把受保护草稿写入独立草稿区，确保刷新不丢且横幅立即可见
+      preserved.forEach((s) => persistDetachedDraftNow(s));
+      const ids = new Set(preserved.map((s) => s.id));
+      state.scripts = preserved.concat(reloaded.scripts.filter((s) => !ids.has(s.id)));
+      state.indexLocked = Boolean(reloaded.indexLocked);
+      refreshHealthFlagsFromDisk();
+      syncStorageMaintenanceUi();
+      renderScriptList();
+      if (!state.scripts.some((s) => s.id === state.activeId)) {
+        state.activeId = state.scripts[0].id;
+        loadActiveScriptIntoEditor();
+      } else {
+        syncDetachedDraftBanner();
+        const active = getActiveScript();
+        if (active && state.detachedDraftIds.has(active.id)) {
+          setSaveStatus('error', state.unsavedDraftIds.has(active.id) ? '草稿仅内存' : '已暂存草稿区');
+        }
+      }
+      showToast('检测到其他标签页清空了本地存储，已刷新列表并保护未保存草稿');
+      return;
+    }
+
+    if (e.key === NS.Storage.KEYS.SETTINGS) {
+      state.settings = NS.Storage.loadSettings();
+      applyUiTheme(state.settings.uiTheme);
+      syncQuickBar();
+      if (prompter && prompter.isOpen) prompter.applySettings(true);
+      return;
+    }
+
+    if (e.key === NS.Storage.KEYS.INDEX) {
+      const idxRes = NS.Storage.readIndex();
+      // 若其他标签页已将索引修复为健康状态，节流复核健康状态避免高频编辑全库重解析掉帧
+      if (idxRes.ok && !idxRes.missing) {
+        if (state.indexLocked) {
+          refreshHealthFlagsFromDisk();
+          if (!state.indexLocked) {
+            setSaveStatus(state.dirtyIds.size > 0 ? 'error' : 'saved', state.dirtyIds.size > 0 ? '部分未保存' : '已本地保存');
+            showToast('另一标签页已修复本地索引，本页已自动解除锁定');
+          }
+          syncStorageMaintenanceUi();
+        } else {
+          clearTimeout(state.healthCheckTimer);
+          state.healthCheckTimer = setTimeout(() => {
+            refreshHealthFlagsFromDisk();
+            syncStorageMaintenanceUi();
+          }, 800);
+        }
+      }
+
+      if (!idxRes.ok || !Array.isArray(idxRes.ids)) return;
+      const newIds = idxRes.ids;
+      const newIdSet = new Set(newIds);
+      const map = new Map(state.scripts.map((s) => [s.id, s]));
+      const nextScripts = [];
+      let activeUpdatedFromDisk = false;
+
+      newIds.forEach((id) => {
+        if (state.dirtyIds.has(id) && map.has(id)) {
+          nextScripts.push(map.get(id));
+        } else {
+          const fresh = NS.Storage.readScriptById(id);
+          if (fresh) {
+            if (
+              id === state.activeId &&
+              (fresh.rev > state.editorBaseRev ||
+                (fresh.rev === state.editorBaseRev && fresh.writeToken && fresh.writeToken !== state.editorWriteToken))
+            ) {
+              activeUpdatedFromDisk = true;
+            }
+            nextScripts.push(fresh);
+          } else if (map.has(id)) {
+            nextScripts.push(map.get(id));
+          }
+        }
+      });
+
+      let deletedActiveDraft = null;
+      const preservedIds = new Set(
+        Array.from(state.dirtyIds)
+          .concat(Array.from(state.unpersistedIds))
+          .concat(Array.from(state.detachedDraftIds))
+      );
+      preservedIds.forEach((pid) => {
+        if (!newIdSet.has(pid) && map.has(pid)) {
+          const draft = map.get(pid);
+          nextScripts.unshift(draft);
+          if (pid === state.activeId && !state.unpersistedIds.has(pid) && !state.detachedDraftIds.has(pid)) {
+            deletedActiveDraft = draft;
+          }
+        }
+      });
+
+      if (nextScripts.length > 0) {
+        state.scripts = nextScripts;
+        if (!state.scripts.some((s) => s.id === state.activeId)) {
+          state.activeId = state.scripts[0].id;
+          loadActiveScriptIntoEditor();
+        } else if (activeUpdatedFromDisk && !state.dirtyIds.has(state.activeId)) {
+          loadActiveScriptIntoEditor();
+        }
+        renderScriptList();
+      } else {
+        // 索引变空且无本地保留草稿时重刷同步
+        const fresh = NS.Storage.createScript({ title: '未命名提词稿', content: '' });
+        state.scripts = [fresh];
+        state.activeId = fresh.id;
+        state.unpersistedIds.add(fresh.id);
+        loadActiveScriptIntoEditor();
+        renderScriptList();
+      }
+
+      if (deletedActiveDraft) {
+        promptRemoteDeletionRecovery(deletedActiveDraft);
+      }
+      return;
+    }
+
+    if (e.key.startsWith(NS.Storage.KEYS.ITEM_PREFIX)) {
+      const changedId = e.key.slice(NS.Storage.KEYS.ITEM_PREFIX.length);
+      const latest = NS.Storage.readScriptById(changedId);
+      if (!latest) return;
+
+      const idx = state.scripts.findIndex((s) => s.id === changedId);
+      if (changedId === state.activeId) {
+        const local = state.scripts[idx];
+        if (!local) return;
+        const isNewer =
+          latest.rev > state.editorBaseRev ||
+          (latest.rev === state.editorBaseRev && latest.writeToken && latest.writeToken !== state.editorWriteToken);
+        if (!isNewer) return;
+
+        if (!state.dirtyIds.has(changedId)) {
+          Object.assign(local, latest);
+          loadActiveScriptIntoEditor();
+          renderScriptList();
+          showToast('已自动同步另一标签页的更新');
+        } else {
+          promptVersionConflict(local, latest);
+        }
+      } else {
+        if (idx >= 0) {
+          if (!state.dirtyIds.has(changedId)) state.scripts[idx] = latest;
+        } else {
+          state.scripts.unshift(latest);
+        }
+        renderScriptList();
+      }
+    }
+  }
+
+  function updateEditorStats(content) {
+    const stats = NS.Parser.analyzeScript(content);
+    dom.statChars.textContent = stats.totalChars + ' 字';
+    dom.statDuration.textContent = '预计 ' + NS.Parser.formatDurationShort(stats.estimatedSeconds);
+    dom.statChapters.textContent = stats.chapterCount + ' 章节';
+  }
+
+  function buildCardExcerpt(content) {
+    return (content || '')
+      .replace(/^\s*#{1,3}\s+/gm, '')
+      .replace(/==/g, '')
+      .replace(/\s+/g, ' ')
+      .trim();
+  }
+
+  function getSortedFilteredScripts() {
+    const q = state.searchQuery;
+    return state.scripts
+      .slice()
+      .sort((a, b) => {
+        if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
+        return (b.updatedAt || 0) - (a.updatedAt || 0);
+      })
+      .filter((s) => {
+        if (!q) return true;
+        return (
+          (s.title || '').toLowerCase().includes(q) ||
+          (s.content || '').toLowerCase().includes(q)
+        );
+      });
+  }
+
+  function updateActiveCardDom(script, opts) {
+    const options = opts || {};
+    const cards = dom.scriptList.children;
+    let targetCard = null;
+    for (let i = 0; i < cards.length; i++) {
+      if (cards[i].dataset && cards[i].dataset.scriptId === script.id) {
+        targetCard = cards[i];
+        break;
+      }
+    }
+
+    if (!targetCard) {
+      if (options.reorder && state.searchQuery) renderScriptList();
+      return;
+    }
+
+    const stats = NS.Parser.analyzeScript(script.content);
+    const titleEl = targetCard.querySelector('.script-card-title');
+    const excerptEl = targetCard.querySelector('.script-card-excerpt');
+    const metaCountsEl = targetCard.querySelector('.script-meta-counts');
+    const metaTimeEl = targetCard.querySelector('.script-meta-time');
+
+    if (titleEl) titleEl.textContent = script.title || '未命名提词稿';
+    if (excerptEl) excerptEl.textContent = buildCardExcerpt(script.content) || '暂无正文内容';
+    if (metaCountsEl) metaCountsEl.textContent = stats.totalChars + ' 字 · ' + NS.Parser.formatDurationShort(stats.estimatedSeconds);
+    if (metaTimeEl) metaTimeEl.textContent = formatRelativeDate(script.updatedAt);
+
+    if (options.reorder) {
+      const sorted = getSortedFilteredScripts();
+      const targetPos = sorted.findIndex((s) => s.id === script.id);
+      if (targetPos === -1) {
+        renderScriptList();
+        return;
+      }
+      const currentPos = Array.prototype.indexOf.call(cards, targetCard);
+      if (currentPos !== targetPos) {
+        const refNode = cards[targetPos + (currentPos < targetPos ? 1 : 0)] || null;
+        dom.scriptList.insertBefore(targetCard, refNode);
+      }
+    }
+  }
+
+  function renderScriptList() {
+    const sorted = getSortedFilteredScripts();
+
+    dom.librarySummary.textContent = '共 ' + state.scripts.length + ' 篇本地稿件';
+    dom.scriptList.innerHTML = '';
+
+    if (!sorted.length) {
+      const empty = document.createElement('div');
+      empty.className = 'empty-list-hint';
+      empty.textContent = state.searchQuery ? '未找到匹配的提词稿' : '暂无稿件，点击上方新建';
+      dom.scriptList.appendChild(empty);
+      return;
+    }
+
+    sorted.forEach((item) => {
+      const card = document.createElement('div');
+      card.className = 'script-card' + (item.id === state.activeId ? ' active' : '');
+      card.setAttribute('role', 'listitem');
+      card.tabIndex = 0;
+      card.setAttribute('aria-current', item.id === state.activeId ? 'true' : 'false');
+      card.dataset.scriptId = item.id;
+
+      const stats = NS.Parser.analyzeScript(item.content);
+      const excerpt = buildCardExcerpt(item.content);
+
+      card.innerHTML =
+        '<div class="script-card-top">' +
+          '<div class="script-card-title">' + NS.Parser.escapeHtml(item.title || '未命名提词稿') + '</div>' +
+          '<div class="script-card-actions">' +
+            '<button class="card-mini-btn ' + (item.pinned ? 'pinned' : '') + '" data-card-action="pin" title="' + (item.pinned ? '取消置顶' : '置顶稿件') + '" aria-label="' + (item.pinned ? '取消置顶' : '置顶稿件') + '">' + (item.pinned ? '★' : '☆') + '</button>' +
+            '<button class="card-mini-btn" data-card-action="dup" title="复制副本" aria-label="复制副本">⧉</button>' +
+            '<button class="card-mini-btn delete" data-card-action="del" title="删除稿件" aria-label="删除稿件">✕</button>' +
+          '</div>' +
+        '</div>' +
+        '<div class="script-card-excerpt">' + NS.Parser.escapeHtml(excerpt || '暂无正文内容') + '</div>' +
+        '<div class="script-card-meta">' +
+          '<span class="script-meta-counts">' + stats.totalChars + ' 字 · ' + NS.Parser.formatDurationShort(stats.estimatedSeconds) + '</span>' +
+          '<span class="script-meta-time">' + formatRelativeDate(item.updatedAt) + '</span>' +
+        '</div>';
+
+      card.addEventListener('click', (e) => {
+        const actionBtn = e.target.closest('button[data-card-action]');
+        if (actionBtn) {
+          e.stopPropagation();
+          handleCardAction(item.id, actionBtn.dataset.cardAction);
+          return;
+        }
+        selectScript(item.id);
+      });
+
+      card.addEventListener('keydown', (e) => {
+        if (e.target !== card) return;
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault();
+          selectScript(item.id);
+        }
+      });
+
+      dom.scriptList.appendChild(card);
+    });
+  }
+
+  async function selectScript(id) {
+    if (id === state.activeId) {
+      if (isNarrowScreen()) setSidebarCollapsed(true);
+      return;
+    }
+    if (state.busyAction) {
+      showToast('正在保存处理中，请稍候…');
+      return;
+    }
+    state.busyAction = true;
+    try {
+      const flushRes = await flushPendingSave(state.activeId);
+      if (flushRes.conflict || flushRes.deletedRemotely || state.conflictPromptOpen) return;
+
+      state.activeId = id;
+      NS.Storage.setActiveId(id);
+      renderScriptList();
+      loadActiveScriptIntoEditor();
+      if (isNarrowScreen()) setSidebarCollapsed(true);
+    } finally {
+      state.busyAction = false;
+    }
+  }
+
+  async function ensureNonEmptyLibraryAfterRemoval(removedId) {
+    let fallbackSaveOk = true;
+    if (state.scripts.length === 0) {
+      const fresh = NS.Storage.createScript({ title: '未命名提词稿', content: '' });
+      const fs = state.indexLocked
+        ? { ok: false }
+        : await NS.Storage.saveScriptItemLocked(fresh, { force: true, keepRev: true });
+      fallbackSaveOk = fs.ok;
+      if (!fs.ok) {
+        state.dirtyIds.add(fresh.id);
+        state.unpersistedIds.add(fresh.id);
+      }
+      state.scripts.push(fs.ok ? fs.script : fresh);
+    }
+    if (state.activeId === removedId) {
+      state.activeId = state.scripts[0].id;
+      NS.Storage.setActiveId(state.activeId);
+      loadActiveScriptIntoEditor();
+    }
+    renderScriptList();
+    return fallbackSaveOk;
+  }
+
+  async function handleCardAction(id, action) {
+    const idx = state.scripts.findIndex((s) => s.id === id);
+    if (idx < 0) return;
+    const target = state.scripts[idx];
+
+    if (action === 'pin') {
+      if (state.indexLocked) {
+        showToast(formatWriteError('corrupted_index_locked'));
+        return;
+      }
+      if (state.detachedDraftIds.has(id)) {
+        promptRemoteDeletionRecovery(target);
+        return;
+      }
+      if (state.unpersistedIds.has(id) || state.dirtyIds.has(id)) {
+        const f = await flushPendingSave(id);
+        if (!f.ok) return;
+      }
+      const res = await NS.Storage.togglePinByIdLocked(id);
+      if (res.ok) {
+        Object.assign(target, res.script);
+        if (id === state.activeId) loadActiveScriptIntoEditor();
+        renderScriptList();
+        showToast(target.pinned ? '已置顶稿件' : '已取消置顶');
+      } else if (res.deletedRemotely) {
+        const curIdx = state.scripts.findIndex((s) => s.id === id);
+        if (curIdx >= 0) state.scripts.splice(curIdx, 1);
+        state.dirtyIds.delete(id);
+        state.unpersistedIds.delete(id);
+        state.detachedDraftIds.delete(id);
+        const fbOk = await ensureNonEmptyLibraryAfterRemoval(id);
+        showToast(fbOk ? '该稿件已在另一标签页被删除，已刷新列表' : '该稿件已删除，但补建空白稿写入失败');
+      } else {
+        showToast(formatWriteError(res.error));
+      }
+    } else if (action === 'dup') {
+      const created = await createAndSelectScript({
+        title: (target.title || '未命名') + '（副本）',
+        content: target.content
+      });
+      if (!created.conflict && created.saved) showToast('已复制稿件副本');
+    } else if (action === 'del') {
+      const targetId = target.id;
+      const targetTitle = target.title || '未命名提词稿';
+      openConfirm(
+        '删除提词稿',
+        '确定要删除「' + targetTitle + '」吗？此操作无法撤销。',
+        async () => {
+          cancelScriptSaveTimer(targetId);
+
+          const curIdx = state.scripts.findIndex((s) => s.id === targetId);
+          if (curIdx < 0) return;
+
+          const wasDetached = state.detachedDraftIds.has(targetId);
+          const skipDiskDelete = state.unpersistedIds.has(targetId) || wasDetached;
+          if (!skipDiskDelete) {
+            if (state.indexLocked) {
+              showToast(formatWriteError('corrupted_index_locked'));
+              return;
+            }
+            const delRes = await NS.Storage.deleteScriptByIdLocked(targetId);
+            if (!delRes.ok) {
+              showToast(formatWriteError(delRes.error));
+              return;
+            }
+          }
+          // 无论通过侧边栏「✕」还是顶部横幅删除，都彻底清除独立草稿区记录，杜绝刷新后复活
+          NS.Storage.removeDetachedDraft(targetId);
+
+          state.dirtyIds.delete(targetId);
+          state.unpersistedIds.delete(targetId);
+          state.detachedDraftIds.delete(targetId);
+          state.unsavedDraftIds.delete(targetId);
+          state.editSeqs.delete(targetId);
+          state.lastPersistedSeqs.delete(targetId);
+          state.scripts.splice(curIdx, 1);
+
+          const fbOk = await ensureNonEmptyLibraryAfterRemoval(targetId);
+          syncDetachedDraftBanner();
+          if (fbOk) showToast(wasDetached ? '已彻底删除该独立草稿' : '已删除稿件');
+          else showToast('已删除原稿，但补建空白稿未能持久化到存储');
+        }
+      );
+    }
+  }
+
+  /* ==================== 口播标记与编辑快捷工具 ==================== */
+  async function handleToolbarAction(action) {
+    const ta = dom.contentInput;
+    const start = ta.selectionStart || 0;
+    const end = ta.selectionEnd || 0;
+    const val = ta.value;
+    const selected = val.slice(start, end);
+
+    if (action === 'highlight') {
+      const inner = selected || '重点词汇';
+      replaceSelection(ta, '==' + inner + '==', start + 2, start + 2 + inner.length);
+    } else if (action === 'chapter') {
+      const prefix = start > 0 && val[start - 1] !== '\n' ? '\n# ' : '# ';
+      const inner = selected || '章节标题';
+      replaceSelection(ta, prefix + inner + '\n', start + prefix.length, start + prefix.length + inner.length);
+    } else if (action === 'pause') {
+      replaceSelection(ta, '[停顿]', start + 4, start + 4);
+    } else if (action === 'cue') {
+      const inner = selected || '微笑，放慢语速';
+      replaceSelection(ta, '((' + inner + '))', start + 2, start + 2 + inner.length);
+    } else if (action === 'format') {
+      const cleaned = NS.Parser.tidyText(ta.value);
+      ta.value = cleaned;
+      onEditorChanged();
+      showToast('已完成排版整理');
+    } else if (action === 'copy') {
+      copyTextToClipboard(ta.value);
+    } else if (action === 'clear') {
+      if (!ta.value.trim()) return;
+      const targetScript = getActiveScript();
+      if (!targetScript) return;
+      const capturedId = targetScript.id;
+
+      // 先暂停挂起的 280ms 防抖并等在途写盘结束再快照版本，杜绝单页/APK 确认弹窗期间触发假冲突
+      cancelScriptSaveTimer(capturedId);
+      const pendingFlight = state.inFlightSaves.get(capturedId);
+      if (pendingFlight) {
+        await pendingFlight.catch(() => {});
+      }
+      const liveScript = state.scripts.find((s) => s.id === capturedId);
+      if (!liveScript) return;
+
+      const capturedRev = state.editorScriptId === capturedId ? state.editorBaseRev : liveScript.rev;
+      const capturedToken = state.editorScriptId === capturedId ? state.editorWriteToken : liveScript.writeToken;
+
+      openConfirm(
+        '清空当前正文',
+        '确定清空「' + (liveScript.title || '未命名提词稿') + '」的全部正文内容吗？',
+        async () => {
+          const sc = state.scripts.find((s) => s.id === capturedId);
+          if (!sc) return;
+
+          const wasDirty = state.dirtyIds.has(capturedId);
+          const prevContent = sc.content;
+          const prevUpdatedAt = sc.updatedAt;
+          cancelScriptSaveTimer(capturedId);
+
+          sc.content = '';
+          sc.updatedAt = Date.now();
+          const clearSeq = bumpEditSeq(capturedId);
+          state.dirtyIds.add(capturedId);
+
+          if (state.detachedDraftIds.has(capturedId)) {
+            persistDetachedDraftNow(sc);
+            if (state.activeId === capturedId && getEditSeq(capturedId) === clearSeq) {
+              dom.contentInput.value = '';
+              updateEditorStats('');
+              dom.contentInput.focus();
+            }
+            updateActiveCardDom(sc, { reorder: false });
+            showToast('已清空草稿正文');
+            return;
+          }
+
+          const res = await persistScript(sc, {
+            expectedRev: capturedRev,
+            expectedWriteToken: capturedToken,
+            force: false
+          });
+
+          if (res.ok) {
+            if (state.activeId === capturedId && getEditSeq(capturedId) === clearSeq) {
+              dom.contentInput.value = '';
+              updateEditorStats('');
+              dom.contentInput.focus();
+            }
+            showToast('已清空正文');
+          } else if (res.conflict || res.deletedRemotely) {
+            if (state.activeId === capturedId && getEditSeq(capturedId) === clearSeq) {
+              dom.contentInput.value = '';
+              updateEditorStats('');
+            }
+          } else {
+            // 完整回滚原正文、原时间戳及原有待保存标记（无论当前是否已切换其他稿件）
+            sc.content = prevContent;
+            sc.updatedAt = prevUpdatedAt;
+            if (wasDirty) {
+              state.dirtyIds.add(capturedId);
+              if (!state.detachedDraftIds.has(capturedId)) {
+                scheduleScriptSave(sc);
+              }
+            } else {
+              state.dirtyIds.delete(capturedId);
+            }
+            if (state.activeId === capturedId && getEditSeq(capturedId) === clearSeq) {
+              dom.contentInput.value = prevContent;
+              updateEditorStats(prevContent);
+            }
+            updateActiveCardDom(sc, { reorder: false });
+          }
+        },
+        () => {
+          // 用户取消清空时，若仍有未保存修改则恢复防抖落盘
+          const sc = state.scripts.find((s) => s.id === capturedId);
+          if (sc && state.dirtyIds.has(capturedId)) {
+            if (state.detachedDraftIds.has(capturedId)) scheduleDetachedDraftSave(sc);
+            else scheduleScriptSave(sc);
+          }
+        }
+      );
+    }
+  }
+
+  function replaceSelection(ta, replacement, selectStart, selectEnd) {
+    const start = ta.selectionStart || 0;
+    const end = ta.selectionEnd || 0;
+    ta.value = ta.value.slice(0, start) + replacement + ta.value.slice(end);
+    ta.focus();
+    ta.setSelectionRange(selectStart, selectEnd);
+    onEditorChanged();
+  }
+
+  /* ==================== 剪贴板粘贴与复制 ==================== */
+  async function readClipboardTextSafe() {
+    const nb = getNativeBridge();
+    if (nb && typeof nb.readClipboard === 'function') {
+      try {
+        const text = nb.readClipboard();
+        return { ok: true, text: typeof text === 'string' ? text : '' };
+      } catch (_) {
+        return { ok: false, reason: '读取系统剪贴板失败，请在下方输入框长按粘贴' };
+      }
+    }
+    if (!window.isSecureContext) {
+      return { ok: false, reason: '普通 HTTP 下浏览器禁止一键读取剪贴板，请在下方输入框长按粘贴' };
+    }
+    if (!navigator.clipboard || !navigator.clipboard.readText) {
+      return { ok: false, reason: '当前浏览器不支持一键读取剪贴板，请在输入框内手动粘贴' };
+    }
+    try {
+      const text = await navigator.clipboard.readText();
+      return { ok: true, text: text };
+    } catch (_) {
+      return { ok: false, reason: '未获剪贴板权限，请在下方输入框长按粘贴或按 Ctrl+V' };
+    }
+  }
+
+  async function copyTextToClipboard(text) {
+    if (!text) {
+      showToast('当前正文为空');
+      return;
+    }
+    const nb = getNativeBridge();
+    if (nb && typeof nb.writeClipboard === 'function') {
+      try {
+        if (nb.writeClipboard(text)) {
+          showToast('已复制全文到剪贴板');
+          return;
+        }
+      } catch (_) {}
+    }
+    try {
+      if (window.isSecureContext && navigator.clipboard && navigator.clipboard.writeText) {
+        await navigator.clipboard.writeText(text);
+        showToast('已复制全文到剪贴板');
+        return;
+      }
+    } catch (_) {}
+
+    const tmp = document.createElement('textarea');
+    tmp.value = text;
+    tmp.style.position = 'fixed';
+    tmp.style.opacity = '0';
+    document.body.appendChild(tmp);
+    tmp.select();
+    let copied = false;
+    try {
+      copied = Boolean(document.execCommand('copy'));
+    } catch (_) {
+      copied = false;
+    }
+    document.body.removeChild(tmp);
+
+    if (copied) showToast('已复制全文到剪贴板');
+    else showToast('自动复制受限，请在编辑框内全选手动复制');
+  }
+
+  async function openPasteModal() {
+    dom.pasteTextarea.value = '';
+    const res = await readClipboardTextSafe();
+    if (res.ok && res.text && res.text.trim()) {
+      dom.pasteTextarea.value = res.text;
+      dom.pasteModalHint.textContent = '已自动读取系统剪贴板内容，请选择导入方式（也可在此微调后再应用）：';
+    } else if (!res.ok) {
+      dom.pasteModalHint.textContent = res.reason;
+    } else {
+      dom.pasteModalHint.textContent = '请点击「读取剪贴板」，或直接在下方输入框内长按粘贴 / Ctrl+V：';
+    }
+    openModal(dom.pasteModal);
+  }
+
+  async function handleDirectPasteNewScript() {
+    const res = await readClipboardTextSafe();
+    if (res.ok && res.text && res.text.trim()) {
+      const created = await createAndSelectScript({
+        title: NS.Parser.deriveTitleFromText(res.text),
+        content: NS.Parser.tidyText(res.text)
+      });
+      if (created.conflict) return;
+      if (isNarrowScreen()) setSidebarCollapsed(true);
+      if (created.saved) showToast('已从剪贴板新建提词稿');
+    } else {
+      openPasteModal();
+    }
+  }
+
+  async function applyPastedContent(mode) {
+    const raw = dom.pasteTextarea.value;
+    if (!raw || !raw.trim()) {
+      showToast('请先在输入框内粘贴文字内容');
+      dom.pasteTextarea.focus();
+      return;
+    }
+
+    const cleaned = raw.replace(/\r\n?/g, '\n').trim();
+    if (cleaned.length > NS.Storage.MAX_SCRIPT_CONTENT_LEN) {
+      showToast('粘贴内容超过 50 万字符上限，请拆分为多篇提词稿后再导入');
+      return;
+    }
+    if (mode === 'new') {
+      const created = await createAndSelectScript({
+        title: NS.Parser.deriveTitleFromText(cleaned),
+        content: cleaned
+      });
+      if (created.conflict) return;
+      if (created.saved) showToast('已粘贴为新稿件');
+      closeModal(dom.pasteModal, { asCancel: false });
+      return;
+    }
+
+    const sc = getActiveScript();
+    if (!sc) return;
+
+    if (mode === 'replace') {
+      dom.contentInput.value = cleaned;
+      if (!dom.titleInput.value.trim() || dom.titleInput.value === '未命名提词稿') {
+        dom.titleInput.value = NS.Parser.deriveTitleFromText(cleaned);
+      }
+      onEditorChanged();
+      const flushRes = await flushPendingSave(sc.id);
+      if (flushRes.conflict || flushRes.deletedRemotely || state.conflictPromptOpen) return;
+      if (flushRes.detached) showToast('已更新当前独立草稿，请点击顶部「另存为新稿件」保存至正式列表');
+      else if (flushRes.ok) showToast('已替换当前稿件正文');
+    } else if (mode === 'append') {
+      const prev = dom.contentInput.value.trim();
+      const merged = prev ? prev + '\n\n' + cleaned : cleaned;
+      if (merged.length > NS.Storage.MAX_SCRIPT_CONTENT_LEN) {
+        showToast('追加后正文将超过 50 万字符上限，已取消追加，建议粘贴为新稿件');
+        return;
+      }
+      dom.contentInput.value = merged;
+      onEditorChanged();
+      const flushRes = await flushPendingSave(sc.id);
+      if (flushRes.conflict || flushRes.deletedRemotely || state.conflictPromptOpen) return;
+      if (flushRes.detached) showToast('已追加至当前独立草稿，请点击顶部「另存为新稿件」保存至正式列表');
+      else if (flushRes.ok) showToast('已追加到当前稿件末尾');
+    }
+
+    closeModal(dom.pasteModal, { asCancel: false });
+  }
+
+  /* ==================== 文件导入（自动识别 UTF-8/UTF-16 BOM）/ 导出 / 备份恢复 ==================== */
+  function decodeTextBuffer(buffer) {
+    const bytes = new Uint8Array(buffer);
+    let encoding = 'utf-8';
+    let offset = 0;
+
+    if (bytes.length >= 2 && bytes[0] === 0xff && bytes[1] === 0xfe) {
+      encoding = 'utf-16le';
+      offset = 2;
+    } else if (bytes.length >= 2 && bytes[0] === 0xfe && bytes[1] === 0xff) {
+      encoding = 'utf-16be';
+      offset = 2;
+    } else if (bytes.length >= 3 && bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf) {
+      encoding = 'utf-8';
+      offset = 3;
+    }
+
+    if (typeof TextDecoder !== 'undefined') {
+      return new TextDecoder(encoding).decode(bytes.subarray(offset));
+    }
+    let fallback = '';
+    for (let i = offset; i < bytes.length; i++) fallback += String.fromCharCode(bytes[i]);
+    return fallback;
+  }
+
+  function importLocalTextFile(file) {
+    if (!/\.(txt|md|markdown)$/i.test(file.name)) {
+      showToast('仅支持导入 .txt 或 .md 纯文本文件');
+      return;
+    }
+    if (file.size > MAX_IMPORT_BYTES) {
+      showToast('文件超过 2 MB 上限，无法作为单篇提词稿导入');
+      return;
+    }
+
+    const reader = new FileReader();
+    reader.onload = async () => {
+      const text = decodeTextBuffer(reader.result).replace(/\r\n?/g, '\n').trim();
+      if (text.length > NS.Storage.MAX_SCRIPT_CONTENT_LEN) {
+        showToast('文稿超过 50 万字符上限，请拆分后再导入以免内容被截断');
+        return;
+      }
+      const baseName = file.name.replace(/\.(txt|md|markdown)$/i, '') || NS.Parser.deriveTitleFromText(text);
+      const created = await createAndSelectScript({ title: baseName, content: text });
+      if (created.conflict) return;
+      if (state.activeModal === dom.ioModal) closeModal(dom.ioModal, { asCancel: false });
+      if (isNarrowScreen()) setSidebarCollapsed(true);
+      if (created.saved) showToast('已导入文稿：' + baseName);
+    };
+    reader.onerror = () => showToast('文件读取失败，请检查文件权限或编码');
+    reader.readAsArrayBuffer(file);
+  }
+
+  function buildSafeExportFilename(rawTitle, ext) {
+    const cleaned = String(rawTitle || '')
+      .replace(/[\\/:*?"<>|\x00-\x1f]/g, '_')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .slice(0, 60);
+    return (cleaned || '未命名提词稿') + '.' + ext;
+  }
+
+  async function exportCurrentScript(ext) {
+    const script = getActiveScript();
+    if (!script) return;
+    await flushPendingSave(script.id);
+    const filename = buildSafeExportFilename(script.title, ext);
+    const body = ext === 'md' ? '# ' + (script.title || '提词稿') + '\n\n' + script.content : script.content;
+    const dl = triggerDownload(body, filename, 'text/plain;charset=utf-8');
+    if (!dl.ok) {
+      showToast('导出失败，请检查平板存储空间或权限');
+    } else if (dl.savedPath) {
+      showToast('已保存至平板：' + dl.savedPath);
+    } else {
+      showToast('已导出 ' + filename);
+    }
+  }
+
+  async function exportFullBackup() {
+    await flushAllDirtyScriptsLocked();
+    const payload = NS.Storage.buildBackupPayload(state.scripts, state.settings);
+    const payloadBytes = new Blob([payload]).size;
+    const oversizeScripts = state.scripts.filter(
+      (s) => typeof s.content === 'string' && s.content.length > NS.Storage.MAX_SCRIPT_CONTENT_LEN
+    );
+    const exceedsLimits =
+      state.scripts.length > NS.Storage.MAX_BACKUP_SCRIPTS ||
+      payloadBytes > NS.Storage.MAX_BACKUP_BYTES ||
+      oversizeScripts.length > 0;
+    const stamp = new Date().toISOString().slice(0, 10);
+    const dl = triggerDownload(payload, '轻词提词器备份_' + stamp + '.json', 'application/json;charset=utf-8');
+    if (!dl.ok) {
+      showToast('导出备份失败，请检查平板存储空间或权限');
+    } else if (exceedsLimits) {
+      const reasons = [];
+      if (oversizeScripts.length > 0) {
+        const names = oversizeScripts
+          .slice(0, 2)
+          .map((s) => '「' + (s.title || '未命名') + '」')
+          .join('、');
+        reasons.push(oversizeScripts.length + ' 篇超 50 万字符文稿（' + names + '）全文已保底导出但直接恢复会被跳过，建议另行单篇导出 .txt/.md');
+      }
+      if (state.scripts.length > NS.Storage.MAX_BACKUP_SCRIPTS || payloadBytes > NS.Storage.MAX_BACKUP_BYTES) {
+        reasons.push('篇数或总大小超出单文件恢复上限');
+      }
+      showToast((dl.savedPath ? '备份已保存：' + dl.savedPath : '已导出备份') + '（注意：' + reasons.join('；') + '）');
+    } else if (dl.savedPath) {
+      showToast('全量备份已保存：' + dl.savedPath);
+    } else {
+      showToast('已导出全量本地备份');
+    }
+  }
+
+  function restoreBackupFile(file) {
+    if (file.size > 10 * 1024 * 1024) {
+      showToast('备份文件过大（超过 10 MB），无法恢复');
+      return;
+    }
+
+    const reader = new FileReader();
+    reader.onload = () => {
+      try {
+        const parsed = NS.Storage.parseBackupPayload(String(reader.result || ''));
+        if (!parsed.scripts.length) {
+          if (parsed.oversizeCount > 0) {
+            showToast('备份中的 ' + parsed.oversizeCount + ' 篇稿件均超过 50 万字符上限被过滤，请拆分为多篇后再导入');
+          } else {
+            showToast('备份文件中没有可用的有效稿件');
+          }
+          return;
+        }
+        const warnParts = [];
+        if (parsed.invalidCount > 0) warnParts.push(parsed.invalidCount + ' 条无效项');
+        if (parsed.duplicateInFile > 0) warnParts.push(parsed.duplicateInFile + ' 条重复 ID');
+        if (parsed.oversizeCount > 0) warnParts.push(parsed.oversizeCount + ' 篇超 50 万字符文稿');
+        const warnExtra = warnParts.length ? '（已自动过滤 ' + warnParts.join('、') + '）' : '';
+        const unlockNotice = state.indexLocked ? '；同时将先备份原损坏索引并解除锁定' : '';
+
+        if (state.activeModal === dom.ioModal) {
+          closeModal(dom.ioModal, { asCancel: false });
+        }
+
+        openConfirm(
+          '恢复本地备份',
+          '即将导入备份中的 ' + parsed.scripts.length + ' 篇有效稿件' + warnExtra + unlockNotice + '（健康同 ID 稿件自动跳过，已损坏的同 ID 条目将自动修复），是否继续？',
+          async () => {
+            if (state.indexLocked) {
+              const repairable = state.scripts.filter((s) => !state.detachedDraftIds.has(s.id));
+              const rep = await NS.Storage.repairCorruptedIndexLocked(repairable);
+              if (!rep.ok && !rep.alreadyRepaired) {
+                showToast(formatWriteError(rep.error, rep));
+                return;
+              }
+              finalizeIndexUnlock(rep.ok ? rep.indexedIds : repairable.map((s) => s.id));
+            }
+
+            const bulkRes = await NS.Storage.saveScriptsBulkLocked(parsed.scripts, { skipExistingIds: true });
+            const indexedIds = new Set(bulkRes.indexedIds || []);
+            const repairedIds = new Set(bulkRes.repairedIds || []);
+            const localMap = new Map(state.scripts.map((s) => [s.id, s]));
+            let importedCount = 0;
+            let repairedCount = 0;
+
+            parsed.scripts.forEach((sc) => {
+              if (indexedIds.has(sc.id)) {
+                const fresh = NS.Storage.readScriptById(sc.id) || sc;
+                if (!localMap.has(sc.id)) {
+                  state.scripts.push(fresh);
+                  localMap.set(sc.id, fresh);
+                }
+                importedCount += 1;
+              } else if (repairedIds.has(sc.id)) {
+                const fresh = NS.Storage.readScriptById(sc.id) || sc;
+                if (!localMap.has(sc.id)) {
+                  state.scripts.push(fresh);
+                  localMap.set(sc.id, fresh);
+                } else {
+                  Object.assign(localMap.get(sc.id), fresh);
+                }
+                repairedCount += 1;
+              }
+            });
+
+            let settingsOk = true;
+            if (parsed.settings && bulkRes.ok) {
+              state.settings = parsed.settings;
+              const setRes = NS.Storage.saveSettings(state.settings);
+              settingsOk = setRes.ok;
+              applyUiTheme(state.settings.uiTheme);
+              syncQuickBar();
+            }
+
+            refreshHealthFlagsFromDisk();
+            syncStorageMaintenanceUi();
+            renderScriptList();
+
+            if (!bulkRes.ok) {
+              setSaveStatus('error', '恢复未完全写入');
+              showToast('存储受限或已满：实际仅新增 ' + importedCount + ' 篇、修复 ' + repairedCount + ' 篇');
+            } else if (!settingsOk) {
+              showToast('已新增 ' + importedCount + ' 篇、修复 ' + repairedCount + ' 篇，但偏好设置写入失败');
+            } else {
+              setSaveStatus('saved', '已本地保存');
+              const parts = ['新增 ' + importedCount + ' 篇'];
+              if (repairedCount > 0) parts.push('修复损坏 ' + repairedCount + ' 篇');
+              if (bulkRes.skippedCount > 0) parts.push('跳过同 ID ' + bulkRes.skippedCount + ' 篇');
+              showToast('恢复完成：' + parts.join('，'));
+            }
+          }
+        );
+      } catch (err) {
+        showToast('备份解析失败：' + (err.message || '文件格式错误'));
+      }
+    };
+    reader.onerror = () => showToast('备份文件读取失败');
+    reader.readAsText(file, 'utf-8');
+  }
+
+  function triggerDownload(content, filename, mime) {
+    const nb = getNativeBridge();
+    if (nb && typeof nb.saveTextFile === 'function') {
+      try {
+        const savedPath = nb.saveTextFile(filename, content, mime);
+        return savedPath ? { ok: true, savedPath: savedPath } : { ok: false, savedPath: '' };
+      } catch (_) {
+        return { ok: false, savedPath: '' };
+      }
+    }
+    const blob = new Blob([content], { type: mime });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    return { ok: true, savedPath: '' };
+  }
+
+  /* ==================== 启动提词 ==================== */
+  async function startPrompter() {
+    if (prompter && prompter.isOpen) return;
+    if (state.busyAction) {
+      showToast('正在保存处理中，请稍候…');
+      return;
+    }
+    const script = getActiveScript();
+    if (!script) return;
+    state.busyAction = true;
+    try {
+      script.title = dom.titleInput.value;
+      script.content = dom.contentInput.value;
+      const flushRes = await flushPendingSave(script.id);
+      if (flushRes.conflict || flushRes.deletedRemotely || state.conflictPromptOpen || state.activeModal) return;
+      prompter.open(script);
+    } finally {
+      state.busyAction = false;
+    }
+  }
+
+  /* ==================== 弹窗焦点隔离与可访问性 ==================== */
+  function getFocusableElements(container) {
+    const nodes = container.querySelectorAll(
+      'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
+    );
+    return Array.from(nodes).filter((el) => !el.hidden && el.offsetParent !== null);
+  }
+
+  function trapModalTab(e, modal) {
+    const focusables = getFocusableElements(modal);
+    if (!focusables.length) {
+      e.preventDefault();
+      return;
+    }
+    const first = focusables[0];
+    const last = focusables[focusables.length - 1];
+    if (e.shiftKey) {
+      if (document.activeElement === first || !modal.contains(document.activeElement)) {
+        e.preventDefault();
+        last.focus();
+      }
+    } else if (document.activeElement === last || !modal.contains(document.activeElement)) {
+      e.preventDefault();
+      first.focus();
+    }
+  }
+
+  function syncBackgroundInert(modalOpen) {
+    document.body.dataset.modalOpen = modalOpen ? 'true' : 'false';
+    const prompterIsOpen = Boolean(prompter && prompter.isOpen);
+    if (dom.studioView) {
+      dom.studioView.inert = modalOpen || prompterIsOpen;
+    }
+    if (dom.prompterOverlay) {
+      dom.prompterOverlay.inert = modalOpen;
+    }
+  }
+
+  function openModal(el) {
+    if (state.activeModal && state.activeModal !== el) {
+      const prevModal = state.activeModal;
+      prevModal.hidden = true;
+      if (prevModal === dom.confirmModal) {
+        state.confirmCallback = null;
+        state.confirmCancelCallback = null;
+        state.conflictPromptOpen = false;
+      }
+    } else if (!state.activeModal) {
+      state.lastFocusedEl = document.activeElement;
+    }
+
+    state.activeModal = el;
+    el.hidden = false;
+    syncBackgroundInert(true);
+
+    setTimeout(() => {
+      if (state.activeModal !== el) return;
+      const preferred =
+        el.querySelector('textarea:not([disabled])') ||
+        el.querySelector('.btn-primary:not([disabled])') ||
+        getFocusableElements(el)[0];
+      if (preferred && typeof preferred.focus === 'function') {
+        preferred.focus();
+      }
+    }, 30);
+  }
+
+  function closeModal(el, opts) {
+    if (!el) return;
+    const asCancel = Boolean(opts && opts.asCancel);
+    el.hidden = true;
+
+    let cancelCb = null;
+    if (el === dom.confirmModal) {
+      cancelCb = asCancel ? state.confirmCancelCallback : null;
+      state.confirmCallback = null;
+      state.confirmCancelCallback = null;
+      state.conflictPromptOpen = false;
+    }
+
+    if (state.activeModal === el) {
+      state.activeModal = null;
+      syncBackgroundInert(false);
+      const prev = state.lastFocusedEl;
+      state.lastFocusedEl = null;
+      if (prev && typeof prev.focus === 'function' && document.contains(prev)) {
+        try {
+          prev.focus({ preventScroll: true });
+        } catch (_) {}
+      }
+    }
+
+    if (typeof cancelCb === 'function') {
+      cancelCb();
+    }
+  }
+
+  function openConfirm(title, message, onOk, onCancel) {
+    dom.confirmTitle.textContent = title;
+    dom.confirmMessage.textContent = message;
+    state.confirmCallback = typeof onOk === 'function' ? onOk : null;
+    state.confirmCancelCallback = typeof onCancel === 'function' ? onCancel : null;
+    openModal(dom.confirmModal);
+  }
+
+  function showToast(message) {
+    const el = document.createElement('div');
+    el.className = 'toast';
+    el.textContent = message;
+    dom.toastContainer.appendChild(el);
+    setTimeout(() => {
+      el.style.opacity = '0';
+      el.style.transition = 'opacity 0.25s ease';
+      setTimeout(() => el.remove(), 260);
+    }, 2400);
+  }
+
+  function formatRelativeDate(ts) {
+    if (!ts) return '';
+    const d = new Date(ts);
+    const now = new Date();
+    const sameDay =
+      d.getFullYear() === now.getFullYear() &&
+      d.getMonth() === now.getMonth() &&
+      d.getDate() === now.getDate();
+    if (sameDay) {
+      return String(d.getHours()).padStart(2, '0') + ':' + String(d.getMinutes()).padStart(2, '0');
+    }
+    return d.getMonth() + 1 + '/' + d.getDate();
+  }
+
+  /* ==================== 环境安全上下文与控制器变更复验 ==================== */
+  function setEnvBadge(text, isWarn, title) {
+    if (!dom.envStatusBadge) return;
+    dom.envStatusBadge.textContent = text;
+    dom.envStatusBadge.classList.toggle('is-warn', Boolean(isWarn));
+    if (title) dom.envStatusBadge.title = title;
+  }
+
+  function updateEnvironmentBadge() {
+    if (getNativeBridge()) {
+      setEnvBadge('离线应用', false, '独立本地安装包，零联网权限，完全离线运行');
+      return;
+    }
+    const noLocksHint = !NS.Storage.hasWebLocks() ? '（当前浏览器不支持 Web Locks，请勿多标签页同时编辑同一稿件）' : '';
+    if (location.protocol === 'file:') {
+      setEnvBadge('纯本地文件', false, '以本地文件直接打开运行；部分浏览器下 file:// 同源隔离较弱且无法离线缓存' + noLocksHint);
+      return;
+    }
+    if (!window.isSecureContext) {
+      setEnvBadge(
+        'HTTP 安全受限',
+        true,
+        '当前为普通局域网 HTTP，浏览器禁用了离线缓存（PWA）、屏幕常亮与自动读取剪贴板。请改用 HTTPS 或 localhost。' + noLocksHint
+      );
+      return;
+    }
+    if (!('serviceWorker' in navigator)) {
+      setEnvBadge('不支持离线', true, '当前浏览器不支持 Service Worker 离线缓存' + noLocksHint);
+      return;
+    }
+    setEnvBadge('校验缓存中…', false, '正在核实离线资源类型与完整性' + noLocksHint);
+  }
+
+  function verifyWorkerCache(worker) {
+    return new Promise((resolve) => {
+      if (!worker || typeof MessageChannel === 'undefined') {
+        resolve({ ready: false });
+        return;
+      }
+      const ch = new MessageChannel();
+      const timer = setTimeout(() => resolve({ ready: false }), 3000);
+      ch.port1.onmessage = (ev) => {
+        clearTimeout(timer);
+        resolve(ev.data || { ready: false });
+      };
+      try {
+        worker.postMessage({ type: 'CHECK_OFFLINE_READY' }, [ch.port2]);
+      } catch (_) {
+        clearTimeout(timer);
+        resolve({ ready: false });
+      }
+    });
+  }
+
+  async function reverifyActiveController(reg) {
+    const worker = navigator.serviceWorker.controller || (reg && reg.active);
+    if (!worker) {
+      setEnvBadge('离线未激活', true, '请刷新页面让离线服务接管');
+      return;
+    }
+    const check = await verifyWorkerCache(worker);
+    if (check && check.ready) {
+      const versionMatch = !check.version || check.version === EXPECTED_SW_VERSION;
+      if (versionMatch) {
+        setEnvBadge('离线已就绪', false, '当前作用域核心资源与类型已完整校验入库 (' + (check.version || '') + ')');
+      } else {
+        setEnvBadge('离线待更新', true, '当前由旧版离线缓存控制 (' + check.version + ')，刷新页面即可切换到最新版');
+      }
+    } else {
+      setEnvBadge('离线未完整', true, '部分核心缓存资源缺失或类型异常，建议联网刷新一次页面');
+    }
+  }
+
+  function registerServiceWorker() {
+    if (getNativeBridge()) return;
+    if (!('serviceWorker' in navigator)) return;
+    if (location.protocol !== 'http:' && location.protocol !== 'https:') return;
+    if (!window.isSecureContext) return;
+
+    let currentReg = null;
+    navigator.serviceWorker.addEventListener('controllerchange', () => {
+      reverifyActiveController(currentReg);
+    });
+
+    const run = () => {
+      let settled = false;
+      const timeoutId = setTimeout(() => {
+        if (!settled) setEnvBadge('缓存等待超时', true, '离线缓存未及时完成，请刷新页面重试');
+      }, 8000);
+
+      navigator.serviceWorker
+        .register('./sw.js')
+        .then((reg) => {
+          currentReg = reg;
+          const installing = reg.installing || reg.waiting;
+          if (installing) {
+            installing.addEventListener('statechange', () => {
+              if (installing.state === 'redundant' && !navigator.serviceWorker.controller) {
+                settled = true;
+                clearTimeout(timeoutId);
+                setEnvBadge('缓存安装失败', true, '离线资源预缓存未完成，请检查网络或响应内容类型');
+              }
+            });
+          }
+          return navigator.serviceWorker.ready;
+        })
+        .then(async (reg) => {
+          currentReg = reg;
+          await reverifyActiveController(reg);
+          settled = true;
+          clearTimeout(timeoutId);
+        })
+        .catch(() => {
+          settled = true;
+          clearTimeout(timeoutId);
+          setEnvBadge('离线缓存失败', true, 'Service Worker 注册失败，请确认使用有效 HTTPS 证书或 localhost 访问');
+        });
+    };
+
+    if (document.readyState === 'complete') {
+      run();
+    } else {
+      window.addEventListener('load', run, { once: true });
+    }
+  }
+
+  NS.flushForNativeLifecycle = function () {
+    flushAllDirtyScriptsSync();
+    return true;
+  };
+
+  NS.handleNativeBack = function () {
+    if (state.activeModal) {
+      closeModal(state.activeModal, { asCancel: true });
+      return true;
+    }
+    if (prompter && prompter.isOpen) {
+      if (typeof prompter._hasOpenDrawer === 'function' && prompter._hasOpenDrawer()) {
+        prompter.closeDrawers();
+      } else if (prompter.countdownActive) {
+        prompter.cancelCountdown();
+      } else {
+        prompter.close();
+      }
+      return true;
+    }
+    if (isNarrowScreen() && dom.studioView && !dom.studioView.classList.contains('sidebar-collapsed')) {
+      setSidebarCollapsed(true);
+      return true;
+    }
+    // 即将退出原生 App 前立即同步落盘，杜绝最后 280ms 防抖编辑丢失
+    flushAllDirtyScriptsSync();
+    return false;
+  };
+
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', init);
+  } else {
+    init();
+  }
+})(window);
