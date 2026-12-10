@@ -71,6 +71,7 @@ public class MainActivity extends Activity {
         ALLOWED_ASSETS.add("css/styles.css");
         ALLOWED_ASSETS.add("js/storage.js");
         ALLOWED_ASSETS.add("js/parser.js");
+        ALLOWED_ASSETS.add("js/docx.js");
         ALLOWED_ASSETS.add("js/prompter.js");
         ALLOWED_ASSETS.add("js/app.js");
         ALLOWED_ASSETS.add("assets/icon.svg");
@@ -281,9 +282,9 @@ public class MainActivity extends Activity {
             return;
         }
         webView.evaluateJavascript(
-                "(function(){ return window.LitePrompter && window.LitePrompter.handleNativeBack ? window.LitePrompter.handleNativeBack() : false; })()",
+                "(function(){ return window.LitePrompter && window.LitePrompter.handleNativeBack ? window.LitePrompter.handleNativeBack() : true; })()",
                 value -> {
-                    if (!"true".equals(value)) {
+                    if ("false".equals(value)) {
                         finish();
                     }
                 }

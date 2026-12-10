@@ -140,6 +140,7 @@ $webFiles = @(
     'css\styles.css',
     'js\storage.js',
     'js\parser.js',
+    'js\docx.js',
     'js\prompter.js',
     'js\app.js',
     'assets\icon.svg',

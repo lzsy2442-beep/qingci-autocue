@@ -15,11 +15,16 @@
     V1_MIGRATED: 'liteprompter_v1_migrated_v1',
     DETACHED_DRAFTS: 'liteprompter_detached_drafts_v1',
     DETACHED_DRAFT_PREFIX: 'liteprompter_draft_v1_',
+    FALLBACK_LOCK: 'liteprompter_fallback_lock_v1',
     SETTINGS: 'liteprompter_settings_v1',
     ACTIVE_ID: 'liteprompter_active_id_v1'
   };
 
   const LOCK_NAME = 'liteprompter_store_lock_v1';
+  const TAB_LOCK_OWNER = 'tab_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 10);
+  const FALLBACK_LOCK_LEASE_MS = 1200;
+  const FALLBACK_LOCK_TIMEOUT_MS = 3000;
+  const FALLBACK_LOCK_VERIFY_MS = 15;
   const SAFE_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
   const MAX_BACKUP_SCRIPTS = 500;
   const MAX_SCRIPT_CONTENT_LEN = 500000;
@@ -50,11 +55,139 @@
     arrowMode: 'jump'
   });
 
-  // 同标签页内 Promise 队列，配合浏览器级 Web Locks 实现严格的跨标签 + 同页串行临界区
+  // 同标签页内 Promise 队列，配合浏览器级 Web Locks 或 localStorage 租约锁实现跨标签 + 同页串行临界区
   let localLockChain = Promise.resolve();
 
   function hasWebLocks() {
     return typeof navigator !== 'undefined' && Boolean(navigator.locks) && typeof navigator.locks.request === 'function';
+  }
+
+  function delayMs(ms) {
+    return new Promise((resolve) => setTimeout(resolve, ms));
+  }
+
+  function readFallbackLockRecord() {
+    const res = safeStorageGet(KEYS.FALLBACK_LOCK);
+    if (!res.ok) return { ok: false, error: res.error, record: null };
+    if (!res.value) return { ok: true, record: null };
+    const parsed = safeJsonParse(res.value);
+    if (!parsed.ok || !parsed.data || typeof parsed.data !== 'object') {
+      return { ok: true, record: null };
+    }
+    return { ok: true, record: parsed.data };
+  }
+
+  function makeLockFailureResult(errorCode) {
+    return {
+      ok: false,
+      error: errorCode || 'lock_timeout',
+      savedCount: 0,
+      repairedCount: 0,
+      skippedCount: 0,
+      indexedIds: [],
+      repairedIds: [],
+      recovered: []
+    };
+  }
+
+  function hasActiveForeignFallbackLock() {
+    const cur = readFallbackLockRecord();
+    if (!cur.ok || !cur.record) return false;
+    const rec = cur.record;
+    const exp = Number(rec.expiresAt);
+    return Boolean(rec.owner && rec.owner !== TAB_LOCK_OWNER && Number.isFinite(exp) && exp > Date.now());
+  }
+
+  function releaseFallbackLock(token) {
+    const cur = readFallbackLockRecord();
+    if (cur.ok && cur.record && cur.record.owner === TAB_LOCK_OWNER && cur.record.token === token) {
+      safeStorageRemove(KEYS.FALLBACK_LOCK);
+    }
+  }
+
+  async function runWithFallbackLock(taskFn) {
+    const initial = readFallbackLockRecord();
+    if (!initial.ok) {
+      return makeLockFailureResult(initial.error || 'lock_unavailable');
+    }
+
+    const deadline = Date.now() + FALLBACK_LOCK_TIMEOUT_MS;
+    let acquiredToken = '';
+    let acquiredExpiresAt = 0;
+
+    while (Date.now() < deadline) {
+      const stateRes = readFallbackLockRecord();
+      if (!stateRes.ok) {
+        return makeLockFailureResult(stateRes.error || 'lock_unavailable');
+      }
+
+      const rec = stateRes.record;
+      const now = Date.now();
+      const isFree = !rec || !rec.owner || !Number.isFinite(Number(rec.expiresAt)) || Number(rec.expiresAt) <= now;
+
+      if (isFree) {
+        const myToken = makeWriteToken();
+        const myExpiresAt = now + FALLBACK_LOCK_LEASE_MS;
+        const payload = JSON.stringify({
+          owner: TAB_LOCK_OWNER,
+          token: myToken,
+          expiresAt: myExpiresAt
+        });
+        const w = safeStorageSet(KEYS.FALLBACK_LOCK, payload);
+        if (!w.ok) {
+          // 租约锁键写入失败时绝不绕过互斥直接写库，交由上层保留编辑内容并提示错误
+          return makeLockFailureResult(w.error || 'lock_unavailable');
+        }
+        // 竞争窗口复验：让出事件循环后再复查锁归属与有效期，防止后台定时器延迟导致过期执行
+        await delayMs(FALLBACK_LOCK_VERIFY_MS);
+        const verify = readFallbackLockRecord();
+        if (!verify.ok) {
+          return makeLockFailureResult(verify.error || 'lock_unavailable');
+        }
+        const nowAfterVerify = Date.now();
+        const verifyExp = verify.record ? Number(verify.record.expiresAt) : 0;
+        if (
+          verify.record &&
+          verify.record.owner === TAB_LOCK_OWNER &&
+          verify.record.token === myToken
+        ) {
+          if (Number.isFinite(verifyExp) && verifyExp > nowAfterVerify) {
+            acquiredToken = myToken;
+            acquiredExpiresAt = verifyExp;
+            break;
+          }
+          // 后台节流导致复验时租约已过期：先清理自己的过期租约再进入下一轮重抢
+          releaseFallbackLock(myToken);
+        }
+      }
+
+      await delayMs(20 + Math.floor(Math.random() * 20));
+    }
+
+    if (!acquiredToken) {
+      return makeLockFailureResult('lock_timeout');
+    }
+
+    try {
+      // 临界区执行前再次复核租约归属与有效期
+      const preRun = readFallbackLockRecord();
+      const nowBeforeRun = Date.now();
+      const preExp = preRun.ok && preRun.record ? Number(preRun.record.expiresAt) : 0;
+      if (
+        !preRun.ok ||
+        !preRun.record ||
+        preRun.record.owner !== TAB_LOCK_OWNER ||
+        preRun.record.token !== acquiredToken ||
+        !Number.isFinite(preExp) ||
+        preExp <= nowBeforeRun ||
+        acquiredExpiresAt <= nowBeforeRun
+      ) {
+        return makeLockFailureResult('lock_timeout');
+      }
+      return await Promise.resolve().then(taskFn);
+    } finally {
+      releaseFallbackLock(acquiredToken);
+    }
   }
 
   function withStoreLock(taskFn) {
@@ -62,7 +195,7 @@
       if (hasWebLocks()) {
         return navigator.locks.request(LOCK_NAME, { mode: 'exclusive' }, () => Promise.resolve().then(taskFn));
       }
-      return Promise.resolve().then(taskFn);
+      return runWithFallbackLock(taskFn);
     };
     const next = localLockChain.then(run, run);
     localLockChain = next.catch(() => {});
@@ -261,18 +394,28 @@
 
   function removeDetachedDraft(id) {
     if (!isSafeId(id)) return { ok: true };
-    const rm = safeStorageRemove(KEYS.DETACHED_DRAFT_PREFIX + id);
-    // 若仍存在旧版数组键，同步从中移除对应 ID
+
+    // 1. 先清理旧版数组键中的同 ID 副本并校验结果；若失败则立即中止，保留新版独立键防止丢失较新正文
     const legacyRes = safeStorageGet(KEYS.DETACHED_DRAFTS);
-    if (legacyRes.ok && legacyRes.value) {
+    if (!legacyRes.ok) return { ok: false, error: legacyRes.error };
+    if (legacyRes.value) {
       const parsed = safeJsonParse(legacyRes.value);
       if (parsed.ok && Array.isArray(parsed.data)) {
         const next = parsed.data.filter((d) => !d || d.id !== id);
-        if (next.length === 0) safeStorageRemove(KEYS.DETACHED_DRAFTS);
-        else if (next.length !== parsed.data.length) safeStorageSet(KEYS.DETACHED_DRAFTS, JSON.stringify(next));
+        if (next.length === 0) {
+          const rmLegacy = safeStorageRemove(KEYS.DETACHED_DRAFTS);
+          if (!rmLegacy.ok) return rmLegacy;
+        } else if (next.length !== parsed.data.length) {
+          const setLegacy = safeStorageSet(KEYS.DETACHED_DRAFTS, JSON.stringify(next));
+          if (!setLegacy.ok) return setLegacy;
+        }
       }
     }
-    return rm;
+
+    // 2. 确认旧副本已清理后再删除新版独立键
+    const rm = safeStorageRemove(KEYS.DETACHED_DRAFT_PREFIX + id);
+    if (!rm.ok) return rm;
+    return { ok: true };
   }
 
   function createDefaultScripts() {
@@ -1053,8 +1196,12 @@
       if (!iw.ok) return iw;
     }
 
-    safeStorageRemove(KEYS.ITEM_PREFIX + id);
-    return { ok: true };
+    const removed = safeStorageRemove(KEYS.ITEM_PREFIX + id);
+    if (!removed.ok && Array.isArray(baseIds) && baseIds.includes(id)) {
+      const restored = writeIndex(baseIds);
+      if (!restored.ok) return { ...removed, rollbackIncomplete: true };
+    }
+    return removed;
   }
 
   function createScript(opts) {
@@ -1191,6 +1338,7 @@
     uid,
     isSafeId,
     hasWebLocks,
+    hasActiveForeignFallbackLock,
     withStoreLock,
     sanitizeSettings,
     toggleHorizontalMirrorMode,

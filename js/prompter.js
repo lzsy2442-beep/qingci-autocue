@@ -102,6 +102,13 @@
       this.setMarginVal = $('setMarginVal');
       this.setGuidePos = $('setGuidePos');
       this.setGuidePosVal = $('setGuidePosVal');
+      this.drawerStepButtons = Array.from(this.settingsDrawer.querySelectorAll('button[data-step-key]'));
+      this._stepHoldDelayTimer = null;
+      this._stepHoldInterval = null;
+      this._stepActiveBtn = null;
+      this._stepActivePointerId = null;
+      this._stepSuppressedBtn = null;
+      this._stepSuppressTimer = null;
       this.segMirror = $('segMirror');
       this.segAlign = $('segAlign');
       this.segCountdown = $('segCountdown');
@@ -213,6 +220,98 @@
       bindRange(this.setMargin, 'marginX', true);
       bindRange(this.setGuidePos, 'guidePos', true);
 
+      // 抽屉内所有参数「− / +」精细步进按钮（按指针与按钮隔离抑制态，触控取消绝不吞掉键盘点击）
+      const clearStepSuppress = () => {
+        this._stepSuppressedBtn = null;
+        if (this._stepSuppressTimer) {
+          clearTimeout(this._stepSuppressTimer);
+          this._stepSuppressTimer = null;
+        }
+      };
+      const stopStepHold = () => {
+        if (this._stepHoldDelayTimer) {
+          clearTimeout(this._stepHoldDelayTimer);
+          this._stepHoldDelayTimer = null;
+        }
+        if (this._stepHoldInterval) {
+          clearInterval(this._stepHoldInterval);
+          this._stepHoldInterval = null;
+        }
+        this._stepActiveBtn = null;
+        this._stepActivePointerId = null;
+      };
+      this._stopStepHold = () => {
+        stopStepHold();
+        clearStepSuppress();
+      };
+
+      const applyDrawerStep = (btn) => {
+        if (!btn || btn.disabled) {
+          stopStepHold();
+          return;
+        }
+        const key = btn.dataset.stepKey;
+        const delta = Number(btn.dataset.stepDelta);
+        const recalc = btn.dataset.stepRecalc === '1';
+        if (!key || !Number.isFinite(delta)) return;
+        const cur = Number(this.getSettings()[key]);
+        if (!Number.isFinite(cur)) return;
+        const rawNext = Math.round((cur + delta) * 1000) / 1000;
+        const patch = {};
+        patch[key] = rawNext;
+        this.updateSettings(patch);
+        this.applySettings(recalc);
+      };
+
+      this.drawerStepButtons.forEach((btn) => {
+        btn.addEventListener('pointerdown', (e) => {
+          if (e.pointerType === 'mouse' && e.button !== 0) return;
+          if (btn.disabled) return;
+          e.preventDefault();
+          stopStepHold();
+          clearStepSuppress();
+          this._stepActiveBtn = btn;
+          this._stepActivePointerId = e.pointerId;
+          this._stepSuppressedBtn = btn;
+          applyDrawerStep(btn);
+          this._stepHoldDelayTimer = setTimeout(() => {
+            this._stepHoldInterval = setInterval(() => {
+              if (!this.isOpen || this.settingsDrawer.hidden || btn.disabled) {
+                stopStepHold();
+                return;
+              }
+              applyDrawerStep(btn);
+            }, 75);
+          }, 380);
+        });
+        btn.addEventListener('pointerup', (e) => {
+          if (this._stepActiveBtn === btn && (this._stepActivePointerId === null || e.pointerId === this._stepActivePointerId)) {
+            stopStepHold();
+            if (this._stepSuppressedBtn === btn) {
+              if (this._stepSuppressTimer) clearTimeout(this._stepSuppressTimer);
+              this._stepSuppressTimer = setTimeout(clearStepSuppress, 350);
+            }
+            if (typeof btn.blur === 'function') btn.blur();
+          }
+        });
+        const cancelStepPointer = (e) => {
+          if (this._stepActiveBtn === btn && (this._stepActivePointerId === null || e.pointerId === this._stepActivePointerId)) {
+            stopStepHold();
+            clearStepSuppress();
+          }
+        };
+        btn.addEventListener('pointercancel', cancelStepPointer);
+        btn.addEventListener('pointerleave', cancelStepPointer);
+        btn.addEventListener('click', (e) => {
+          if (e.detail > 0 && this._stepSuppressedBtn === btn) {
+            clearStepSuppress();
+            return;
+          }
+          this._releasePointerFocus(e, btn);
+          applyDrawerStep(btn);
+        });
+      });
+
       this._bindSegmented(this.segMirror, (val) => {
         this.updateSettings({ mirror: val });
         this.applySettings(true);
@@ -270,9 +369,14 @@
       document.addEventListener('fullscreenchange', handleViewportChange);
       document.addEventListener('webkitfullscreenchange', handleViewportChange);
 
-      // 页面重新可见时恢复防息屏 Wake Lock
+      // 页面失焦或隐藏时立即停止参数步进连调；重新可见时恢复防息屏 Wake Lock
+      window.addEventListener('blur', () => {
+        if (typeof this._stopStepHold === 'function') this._stopStepHold();
+      });
       document.addEventListener('visibilitychange', () => {
-        if (this.isOpen && document.visibilityState === 'visible') {
+        if (document.hidden) {
+          if (typeof this._stopStepHold === 'function') this._stopStepHold();
+        } else if (this.isOpen && document.visibilityState === 'visible') {
           this._requestWakeLock();
         }
       });
@@ -426,6 +530,23 @@
       this.setMarginVal.textContent = s.marginX + '%';
       this.setGuidePos.value = String(s.guidePos);
       this.setGuidePosVal.textContent = s.guidePos + '%';
+
+      // 同步各参数「− / +」按钮到达上下限时的禁用态
+      const bounds = {
+        speed: [0.5, 15],
+        fontSize: [28, 110],
+        lineHeight: [1.2, 2.4],
+        marginX: [0, 35],
+        guidePos: [15, 55]
+      };
+      this.drawerStepButtons.forEach((btn) => {
+        const key = btn.dataset.stepKey;
+        const delta = Number(btn.dataset.stepDelta);
+        const range = bounds[key];
+        if (!range) return;
+        const val = Number(s[key]);
+        btn.disabled = delta < 0 ? val <= range[0] + 1e-6 : val >= range[1] - 1e-6;
+      });
 
       this._syncSegmented(this.segMirror, s.mirror);
       this._syncSegmented(this.segAlign, s.align);
@@ -694,6 +815,7 @@
     }
 
     toggleDrawer(which) {
+      if (this._stopStepHold) this._stopStepHold();
       const target = which === 'settings' ? this.settingsDrawer : this.chaptersDrawer;
       const other = which === 'settings' ? this.chaptersDrawer : this.settingsDrawer;
       other.hidden = true;
@@ -707,6 +829,7 @@
     }
 
     closeDrawers() {
+      if (this._stopStepHold) this._stopStepHold();
       const hadFocusInDrawer =
         document.activeElement &&
         ((this.settingsDrawer && this.settingsDrawer.contains(document.activeElement)) ||

@@ -32,6 +32,7 @@
           <div class="brand-text">
             <span class="brand-name">轻词提词器</span>
             <span id="saveStatus" class="save-badge">已本地保存</span>
+            <button id="btnExportUnsaved" class="btn btn-secondary" type="button" hidden>导出未保存正文</button>
           </div>
         </div>
       </div>
@@ -138,13 +139,13 @@
               <polyline points="17 8 12 3 7 8"></polyline>
               <line x1="12" y1="3" x2="12" y2="15"></line>
             </svg>
-            <p>松开即可导入 .txt / .md 提词稿</p>
+            <p>松开即可导入 Word (.docx) / .txt / .md 提词稿</p>
           </div>
         </div>
 
-        <!-- 分离草稿可见提示条（仅在当前稿件被远端删除转入独立草稿区时显示） -->
+        <!-- 独立草稿恢复提示条 -->
         <div id="detachedDraftBanner" class="detached-draft-banner" hidden>
-          <span class="detached-draft-text">该稿件已在另一标签页删除，当前内容已自动暂存到独立本地草稿区，不会复活原 ID。</span>
+          <span class="detached-draft-text">这是独立恢复草稿。可另存为新稿件，现有稿件不会被覆盖。</span>
           <div class="detached-draft-actions">
             <button id="btnSaveDetachedAsNew" class="btn btn-primary btn-xs">另存为新稿件</button>
             <button id="btnDiscardDetached" class="btn btn-ghost btn-xs">放弃草稿</button>
@@ -197,24 +198,28 @@
             id="scriptContentInput"
             class="content-textarea"
             spellcheck="false"
-            placeholder="在此输入或直接粘贴您的提词内容...&#10;&#10;💡 实用小技巧：&#10;• 用 ==重要词汇== 在提词时自动荧光高亮&#10;• 行首加 # 标题 即可在提词时按章节一键跳转&#10;• 用 [停顿] 提醒换气，用 ((微笑看镜头)) 添加动作提示&#10;• 支持直接拖入 .txt / .md 文件"
+            placeholder="在此输入或直接粘贴您的提词内容...&#10;&#10;💡 实用小技巧：&#10;• 用 ==重要词汇== 在提词时自动荧光高亮&#10;• 行首加 # 标题 即可在提词时按章节一键跳转&#10;• 用 [停顿] 提醒换气，用 ((微笑看镜头)) 添加动作提示&#10;• 支持导入 Word (.docx) / .txt / .md 文件（电脑端可直接拖入）"
           ></textarea>
         </div>
 
         <!-- 底部快速提词参数预览栏 -->
         <div class="quick-bar">
           <div class="quick-bar-items">
-            <label class="quick-item" title="滚动速度">
+            <div class="quick-item" title="滚动速度">
               <span class="quick-label">速度</span>
-              <input id="quickSpeed" type="range" min="0.5" max="15" step="0.1" value="3.5" />
+              <button id="btnQuickSpeedDown" class="quick-step-btn" type="button" data-quick-key="speed" data-quick-delta="-0.1" title="减慢速度 (-0.1)" aria-label="减慢速度">−</button>
+              <input id="quickSpeed" type="range" min="0.5" max="15" step="0.1" value="3.5" aria-label="滚动速度" />
+              <button id="btnQuickSpeedUp" class="quick-step-btn" type="button" data-quick-key="speed" data-quick-delta="0.1" title="加快速度 (+0.1)" aria-label="加快速度">+</button>
               <strong id="quickSpeedVal">3.5</strong>
-            </label>
+            </div>
 
-            <label class="quick-item" title="提词字号">
+            <div class="quick-item" title="提词字号">
               <span class="quick-label">字号</span>
-              <input id="quickFontSize" type="range" min="28" max="110" step="1" value="56" />
+              <button id="btnQuickFontDown" class="quick-step-btn" type="button" data-quick-key="fontSize" data-quick-delta="-1" title="减小字号 (-1px)" aria-label="减小字号">−</button>
+              <input id="quickFontSize" type="range" min="28" max="110" step="1" value="56" aria-label="提词字号" />
+              <button id="btnQuickFontUp" class="quick-step-btn" type="button" data-quick-key="fontSize" data-quick-delta="1" title="增大字号 (+1px)" aria-label="增大字号">+</button>
               <strong id="quickFontSizeVal">56px</strong>
-            </label>
+            </div>
 
             <button id="quickMirrorBtn" class="quick-toggle" type="button" title="切换水平镜像（分光镜提词器专用）">
               <span>水平镜像</span>
@@ -385,27 +390,47 @@
       <div class="drawer-body">
         <div class="setting-row">
           <div class="setting-label"><span>滚动速度</span><strong id="setSpeedVal">3.5</strong></div>
-          <input id="setSpeed" type="range" min="0.5" max="15" step="0.1" value="3.5" />
+          <div class="setting-stepper-row">
+            <button id="btnSetSpeedDown" class="range-step-btn" type="button" data-step-key="speed" data-step-delta="-0.1" title="减慢速度 (-0.1)" aria-label="减慢滚动速度">−</button>
+            <input id="setSpeed" type="range" min="0.5" max="15" step="0.1" value="3.5" aria-label="滚动速度" />
+            <button id="btnSetSpeedUp" class="range-step-btn" type="button" data-step-key="speed" data-step-delta="0.1" title="加快速度 (+0.1)" aria-label="加快滚动速度">+</button>
+          </div>
         </div>
 
         <div class="setting-row">
           <div class="setting-label"><span>字体大小</span><strong id="setFontSizeVal">56px</strong></div>
-          <input id="setFontSize" type="range" min="28" max="110" step="1" value="56" />
+          <div class="setting-stepper-row">
+            <button id="btnSetFontDown" class="range-step-btn" type="button" data-step-key="fontSize" data-step-delta="-1" data-step-recalc="1" title="减小字号 (-1px)" aria-label="减小字体大小">−</button>
+            <input id="setFontSize" type="range" min="28" max="110" step="1" value="56" aria-label="字体大小" />
+            <button id="btnSetFontUp" class="range-step-btn" type="button" data-step-key="fontSize" data-step-delta="1" data-step-recalc="1" title="增大字号 (+1px)" aria-label="增大字体大小">+</button>
+          </div>
         </div>
 
         <div class="setting-row">
           <div class="setting-label"><span>行间距</span><strong id="setLineHeightVal">1.55</strong></div>
-          <input id="setLineHeight" type="range" min="1.2" max="2.4" step="0.05" value="1.55" />
+          <div class="setting-stepper-row">
+            <button id="btnSetLineHeightDown" class="range-step-btn" type="button" data-step-key="lineHeight" data-step-delta="-0.05" data-step-recalc="1" title="减小行间距 (-0.05)" aria-label="减小行间距">−</button>
+            <input id="setLineHeight" type="range" min="1.2" max="2.4" step="0.05" value="1.55" aria-label="行间距" />
+            <button id="btnSetLineHeightUp" class="range-step-btn" type="button" data-step-key="lineHeight" data-step-delta="0.05" data-step-recalc="1" title="增大行间距 (+0.05)" aria-label="增大行间距">+</button>
+          </div>
         </div>
 
         <div class="setting-row">
           <div class="setting-label"><span>左右留白（收窄视线）</span><strong id="setMarginVal">10%</strong></div>
-          <input id="setMargin" type="range" min="0" max="35" step="1" value="10" />
+          <div class="setting-stepper-row">
+            <button id="btnSetMarginDown" class="range-step-btn" type="button" data-step-key="marginX" data-step-delta="-1" data-step-recalc="1" title="减小左右留白 (-1%)" aria-label="减小左右留白">−</button>
+            <input id="setMargin" type="range" min="0" max="35" step="1" value="10" aria-label="左右留白" />
+            <button id="btnSetMarginUp" class="range-step-btn" type="button" data-step-key="marginX" data-step-delta="1" data-step-recalc="1" title="增大左右留白 (+1%)" aria-label="增大左右留白">+</button>
+          </div>
         </div>
 
         <div class="setting-row">
           <div class="setting-label"><span>阅读基准线位置</span><strong id="setGuidePosVal">30%</strong></div>
-          <input id="setGuidePos" type="range" min="15" max="55" step="1" value="30" />
+          <div class="setting-stepper-row">
+            <button id="btnSetGuidePosDown" class="range-step-btn" type="button" data-step-key="guidePos" data-step-delta="-1" data-step-recalc="1" title="上移阅读基准线 (-1%)" aria-label="上移阅读基准线">−</button>
+            <input id="setGuidePos" type="range" min="15" max="55" step="1" value="30" aria-label="阅读基准线位置" />
+            <button id="btnSetGuidePosUp" class="range-step-btn" type="button" data-step-key="guidePos" data-step-delta="1" data-step-recalc="1" title="下移阅读基准线 (+1%)" aria-label="下移阅读基准线">+</button>
+          </div>
         </div>
 
         <div class="setting-divider"></div>
@@ -528,9 +553,9 @@
 
         <div class="io-section">
           <h4>导入单篇文稿</h4>
-          <p>支持 <code>.txt</code> 或 <code>.md</code> 纯文本文件（也可直接拖入编辑区）。</p>
-          <button id="btnImportTextFile" class="btn btn-secondary btn-block">选择 TXT / MD 文件导入</button>
-          <input id="fileImportText" type="file" accept=".txt,.md,.markdown,text/plain" hidden />
+          <p>支持 <code>Word (.docx)</code>、<code>.txt</code> 或 <code>.md</code> 文件（电脑端也可直接拖入编辑区）。</p>
+          <button id="btnImportTextFile" class="btn btn-secondary btn-block">选择 Word (.docx) / TXT / MD 文件导入</button>
+          <input id="fileImportText" type="file" accept=".docx,.txt,.md,.markdown,application/vnd.openxmlformats-officedocument.wordprocessingml.document,text/plain,text/markdown" hidden />
         </div>
 
         <div class="io-section">
@@ -602,6 +627,7 @@
   <!-- 纯原生模块脚本，兼容 file:// 直接打开与 PWA 离线缓存 -->
   <script defer src="./js/storage.js"></script>
   <script defer src="./js/parser.js"></script>
+  <script defer src="./js/docx.js"></script>
   <script defer src="./js/prompter.js"></script>
   <script defer src="./js/app.js"></script>
 </body>

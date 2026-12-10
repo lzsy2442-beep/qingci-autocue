@@ -747,18 +747,57 @@ button, input, textarea {
 .quick-item {
   display: inline-flex;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
   font-size: 12.5px;
   color: var(--text-secondary);
 }
 
 .quick-item input[type="range"] {
-  width: 96px;
+  width: 86px;
   accent-color: var(--accent);
 }
 
+.quick-step-btn {
+  width: 26px;
+  height: 26px;
+  border-radius: 6px;
+  border: 1px solid var(--border-subtle);
+  background: rgba(255, 255, 255, 0.045);
+  color: var(--text-primary);
+  font-size: 15px;
+  font-weight: 600;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  user-select: none;
+  touch-action: manipulation;
+  transition: background 0.12s ease, border-color 0.12s ease, transform 0.08s ease;
+}
+
+[data-theme="light"] .quick-step-btn {
+  background: var(--bg-elevated);
+}
+
+.quick-step-btn:hover:not(:disabled) {
+  background: var(--bg-elevated);
+  border-color: var(--border-strong);
+}
+
+.quick-step-btn:active:not(:disabled) {
+  transform: scale(0.93);
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.quick-step-btn:disabled {
+  opacity: 0.35;
+  cursor: not-allowed;
+}
+
 .quick-item strong {
-  min-width: 34px;
+  min-width: 36px;
   color: var(--text-primary);
   font-variant-numeric: tabular-nums;
 }
@@ -1440,6 +1479,56 @@ button, input, textarea {
 .setting-label strong {
   color: #22d3ee;
   font-variant-numeric: tabular-nums;
+}
+
+.setting-stepper-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.setting-stepper-row input[type="range"] {
+  flex: 1;
+  min-width: 0;
+  width: auto;
+  accent-color: #22d3ee;
+}
+
+.range-step-btn {
+  width: 32px;
+  height: 32px;
+  flex-shrink: 0;
+  border-radius: 8px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: rgba(255, 255, 255, 0.06);
+  color: #f1f5f9;
+  font-size: 17px;
+  font-weight: 600;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  user-select: none;
+  touch-action: manipulation;
+  transition: background 0.12s ease, border-color 0.12s ease, color 0.12s ease, transform 0.08s ease;
+}
+
+.range-step-btn:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.12);
+  border-color: rgba(255, 255, 255, 0.28);
+}
+
+.range-step-btn:active:not(:disabled) {
+  transform: scale(0.93);
+  background: rgba(34, 211, 238, 0.2);
+  border-color: rgba(34, 211, 238, 0.65);
+  color: #22d3ee;
+}
+
+.range-step-btn:disabled {
+  opacity: 0.32;
+  cursor: not-allowed;
 }
 
 .setting-row input[type="range"] {

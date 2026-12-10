@@ -1,9 +1,11 @@
-# Android 构建产物与中间文件
+# Android 与 Windows 构建产物及中间文件
 *.apk
 *.aab
 *.ap_
 *.dex
 *.class
+*.exe
+*.msi
 build/
 build-stage/
 gen/
@@ -18,6 +20,10 @@ res_flat/
 *.dpapi
 .env
 .env.*
+
+# Python 字节码缓存
+__pycache__/
+*.py[cod]
 
 # 操作系统与编辑器临时文件
 .DS_Store

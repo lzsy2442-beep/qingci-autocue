@@ -1,6 +1,6 @@
 /* 轻词提词器 Service Worker - 严格内容类型校验 + 智能竞速超时 + 作用域隔离 */
 const CACHE_PREFIX = 'liteprompter-';
-const CACHE_VERSION = 'v1.4.3';
+const CACHE_VERSION = 'v1.5.5';
 const NETWORK_TIMEOUT_WITH_CACHE_MS = 1500;
 const NETWORK_TIMEOUT_NO_CACHE_MS = 20000;
 
@@ -11,6 +11,7 @@ const CORE_ASSETS = [
   './css/styles.css',
   './js/storage.js',
   './js/parser.js',
+  './js/docx.js',
   './js/prompter.js',
   './js/app.js',
   './assets/icon.svg',
