@@ -7,8 +7,8 @@
 | 平台 | 如何使用 |
 | --- | --- |
 | Web / iPad | 用浏览器打开 `index.html`，或通过 HTTPS 部署后安装为 PWA。在 Windows 本机可双击 [启动本地服务.bat](./启动本地服务.bat)，默认端口为 `8088`。 |
-| Windows 10 / 11 x64 | 在 [v1.7.2 发布页](https://github.com/lzsy2442-beep/qingci-autocue/releases/tag/v1.7.2) 下载并运行 `轻词提词器-v1.7.2-Windows-Setup.exe`。需要 Microsoft Edge WebView2 Runtime；安装、升级和本地构建见下文。 |
-| Android 6.0+ / 兼容 APK 的鸿蒙设备 | 在 [v1.7.2 发布页](https://github.com/lzsy2442-beep/qingci-autocue/releases/tag/v1.7.2) 下载并安装 `轻词提词器-v1.7.2.apk`。覆盖升级需沿用同一签名证书。 |
+| Windows 10 / 11 x64 | 下载并运行 [Windows 安装包](https://github.com/lzsy2442-beep/qingci-autocue/releases/download/v1.7.2/LitePrompter-v1.7.2-Windows-Setup.exe)。需要 Microsoft Edge WebView2 Runtime；安装、升级和本地构建见下文。 |
+| Android 6.0+ / 兼容 APK 的鸿蒙设备 | 下载并安装 [Android APK](https://github.com/lzsy2442-beep/qingci-autocue/releases/download/v1.7.2/LitePrompter-v1.7.2.apk)。覆盖升级需沿用同一签名证书。 |
 
 安装包随 GitHub Release 提供。仓库内的构建脚本、本地构建命令、安装包体积和 SHA-256 校验值见下方各平台章节。
 
