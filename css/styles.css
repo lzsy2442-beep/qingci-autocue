@@ -1245,7 +1245,23 @@ button, input, textarea {
   margin: 0 auto;
 }
 
+#btnVoice {
+  flex: none;
+  min-width: 102px;
+}
+#btnVoice[aria-pressed="true"] {
+  background: #10434c;
+  border-color: #22d3ee;
+  color: #a5f3fc;
+}
+#btnVoice.speaking {
+  background: #67e8f9;
+  color: #082f49;
+}
+.confirm-text { overflow-wrap: anywhere; }
+
 .progress-slider {
+  min-width: 0;
   flex: 1;
   accent-color: #22d3ee;
   height: 28px;
@@ -1651,6 +1667,20 @@ button, input, textarea {
   overflow: hidden;
 }
 
+#accessModal {
+  color: var(--text-primary);
+  touch-action: auto;
+}
+#accessModal .modal-footer {
+  flex-wrap: wrap;
+  justify-content: space-between;
+}
+#accessModal .btn {
+  flex: 1 0 auto;
+  padding-inline: 8px;
+}
+#accessHint { margin: 12px 0 0; }
+
 .modal-card-sm {
   width: min(400px, 100%);
 }
@@ -1811,7 +1841,8 @@ kbd {
   pointer-events: none;
 }
 
-.prompter-overlay:not([hidden]) ~ .toast-container {
+.prompter-overlay:not([hidden]) ~ .toast-container,
+.prompter-overlay > .toast-container {
   bottom: calc(114px + var(--safe-bottom));
 }
 

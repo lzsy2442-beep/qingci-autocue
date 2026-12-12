@@ -122,7 +122,7 @@ namespace LitePrompterSetup
                     !string.Equals(selfPath, Path.Combine(installDir, "Uninstall.exe"), StringComparison.OrdinalIgnoreCase))
                     throw new InvalidOperationException("请从系统应用列表或已登记的安装目录运行卸载程序。");
 
-                StopRunningApp(installDir);
+                InstallFiles.RequireAppClosed(installDir);
 
                 foreach (string filename in InstallFiles.Payload)
                 {
@@ -162,36 +162,6 @@ namespace LitePrompterSetup
             }
         }
 
-        private static void StopRunningApp(string installDir)
-        {
-            try
-            {
-                string targetExe = Path.GetFullPath(Path.Combine(installDir, "LitePrompter.exe"));
-                Process[] procs = Process.GetProcessesByName("LitePrompter");
-                foreach (Process p in procs)
-                {
-                    try
-                    {
-                        string pPath = "";
-                        try { pPath = p.MainModule.FileName; } catch { }
-                        if (!string.IsNullOrEmpty(pPath) &&
-                            string.Equals(Path.GetFullPath(pPath), targetExe, StringComparison.OrdinalIgnoreCase))
-                        {
-                            p.CloseMainWindow();
-                            if (!p.WaitForExit(1500))
-                            {
-                                p.Kill();
-                                p.WaitForExit(1500);
-                            }
-                        }
-                    }
-                    catch { }
-                    finally { p.Dispose(); }
-                }
-                Thread.Sleep(250);
-            }
-            catch { }
-        }
 
         private static void ScheduleSelfDelete(string exePath, string installDir)
         {

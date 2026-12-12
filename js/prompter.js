@@ -7,12 +7,112 @@
 
   const NS = (global.LitePrompter = global.LitePrompter || {});
 
+  // 与 Android VoiceFeatures 共用 32 ms 分析窗和相同的音量、周期性尺度。
+  class BrowserVoice {
+    constructor(context, stream) {
+      this.analyser = context.createAnalyser();
+      this.analyser.fftSize = 2 ** Math.ceil(Math.log2(context.sampleRate * 0.032));
+      this.source = context.createMediaStreamSource(stream);
+      this.source.connect(this.analyser);
+      this.samples = new Float32Array(this.analyser.fftSize);
+      this.frame = new Float32Array(256);
+      this.step = context.sampleRate / 8000;
+    }
+
+    measure(gate, now) {
+      this.analyser.getFloatTimeDomainData(this.samples);
+      let cursor = this.samples.length - Math.floor(this.step * this.frame.length);
+      let baseline = this.samples[cursor];
+      let energy = 0;
+      for (let i = 0; i < this.frame.length; i++) {
+        const end = this.samples.length - Math.floor((255 - i) * this.step);
+        const length = end - cursor;
+        let sum = 0;
+        while (cursor < end) sum += this.samples[cursor++];
+        const value = sum / length;
+        baseline += 0.08 * (value - baseline);
+        this.frame[i] = value - baseline;
+        energy += this.frame[i] ** 2;
+      }
+      const clarity = this.clarity(energy);
+      gate.observe(now, 10 * Math.log10(energy / this.frame.length + 1e-10), clarity);
+    }
+
+    clarity(energy) {
+      // 摩擦声常有较强的高频分量，或在短于人声基频周期的延迟处就高度相关。
+      let difference = 0;
+      for (let i = 1; i < this.frame.length; i++) {
+        difference += (this.frame[i] - this.frame[i - 1]) ** 2;
+      }
+      if (difference > energy * 1.15) return 0;
+
+      let clarity = 0;
+      let shortPeak = 0;
+      for (let lag = 4; lag <= 105; lag++) {
+        let cross = 0;
+        let power = 1e-10;
+        for (let i = lag; i < this.frame.length; i++) {
+          const a = this.frame[i], b = this.frame[i - lag];
+          cross += a * b;
+          power += a * a + b * b;
+        }
+        const correlation = 2 * cross / power;
+        if (lag < 18) shortPeak = Math.max(shortPeak, correlation);
+        if (lag >= 20) clarity = Math.max(clarity, correlation);
+      }
+      return shortPeak > 0.65 && shortPeak > clarity + 0.05 ? 0 : clarity;
+    }
+  }
+
+  class VoiceGate {
+    constructor(browser) {
+      this.browser = browser;
+      this.floor = -70;
+      this.lastSound = -Infinity;
+      this.lastFrame = -Infinity;
+      this.lastChange = -Infinity;
+      this.anchor = null;
+      this.voicedFrames = 0;
+    }
+
+    observe(now, level, clarity) {
+      if (now - this.lastFrame > 90) this.voicedFrames = 0;
+      this.lastFrame = now;
+      // 持续风噪或风扇声可能高于固定门限。只有低周期性或平稳弱声参与底噪学习。
+      if (this.anchor === null) this.anchor = level;
+      if (Math.abs(level - this.anchor) >= 4) {
+        this.lastChange = now;
+        this.anchor = level;
+      }
+      const changing = now - this.lastChange < 470;
+      const active = now - this.lastSound < 300;
+      const pitched = clarity >= (active ? 0.49 : 0.62);
+      if ((!pitched || !changing) && level < -36 && now - this.lastSound > 280) {
+        const noise = Math.max(-72, Math.min(-42, level));
+        this.floor += (noise - this.floor) * (noise < this.floor ? 0.35 : 0.09);
+      }
+      // 起音需有电平变化。已确认的人声可连续保持，避免轻声长音被当作底噪。
+      const sustaining = now - this.lastSound < 100 && clarity >= 0.6;
+      const voice = pitched && level > Math.max(-64, this.floor + 5) && (changing || sustaining);
+      this.voicedFrames = voice ? this.voicedFrames + 1 : 0;
+      // 启动时连续确认，朗读中允许短促的浊音延续当前会话。
+      if (this.voicedFrames >= (active ? 2 : 3)) this.lastSound = now;
+    }
+
+    isSpeaking(now) {
+      if (this.browser && now - this.lastFrame >= 24) this.browser.measure(this, now);
+      // 跨过字间短暂的无声段，超过 300 ms 没有新的人声帧即停。
+      return now - this.lastSound < 300;
+    }
+  }
+
   class PrompterEngine {
     constructor(options) {
       this.getSettings = options.getSettings;
       this.updateSettings = options.updateSettings;
       this.resetSettings = options.resetSettings;
       this.showToast = options.showToast;
+      this.requestAccess = options.requestAccess;
       this.onClose = options.onClose || function () {};
 
       this.isOpen = false;
@@ -54,6 +154,10 @@
       this.studioView = $('studioView');
       this.overlay = $('prompterOverlay');
       this.stage = $('prompterStage');
+      this.voice = null;
+      this.voiceSequence = 0;
+      this.btnVoice = $('btnVoice');
+      this.voiceLabel = this.btnVoice.querySelector('span');
       this.mirrorLayer = $('prompterMirrorLayer');
       this.content = $('prompterContent');
       this.topHud = $('prompterTopHud');
@@ -133,6 +237,10 @@
         fn();
       };
 
+      this.btnVoice.addEventListener('click', (e) => blurOnPointerClick(e, this.btnVoice, () => this.toggleVoice()));
+      window.addEventListener('pagehide', () => {
+        if (this.voice) this.pause();
+      });
       this.btnExit.addEventListener('click', (e) => blurOnPointerClick(e, this.btnExit, () => this.close()));
       this.btnPlayPause.addEventListener('click', (e) => blurOnPointerClick(e, this.btnPlayPause, () => this.togglePlay(true)));
       this.btnReset.addEventListener('click', (e) => blurOnPointerClick(e, this.btnReset, () => this.resetScroll()));
@@ -375,6 +483,7 @@
       });
       document.addEventListener('visibilitychange', () => {
         if (document.hidden) {
+          if (this.voice && (!this.voice.native || this.voice.gate)) this.pause();
           if (typeof this._stopStepHold === 'function') this._stopStepHold();
         } else if (this.isOpen && document.visibilityState === 'visible') {
           this._requestWakeLock();
@@ -414,6 +523,7 @@
 
     open(script) {
       const parsed = NS.Parser.parseScriptToHtml(script.content);
+      this.emptyScript = parsed.empty;
       this.chapters = parsed.chapters;
       this.titleEl.textContent = script.title || '未命名稿件';
       this.content.innerHTML = parsed.html;
@@ -450,7 +560,6 @@
 
     close() {
       if (!this.isOpen) return;
-      this.cancelCountdown();
       this.pause();
       this.closeDrawers();
       this._releaseWakeLock();
@@ -626,7 +735,146 @@
       }
     }
 
+    toggleVoice() {
+      if (this.voice) {
+        this.pause();
+        return;
+      }
+      if (this.emptyScript) {
+        this.showToast('稿件为空，请先输入提词内容');
+        return;
+      }
+      // WebView2 的同步 COM 代理在访问不存在的 Android 方法时可能抛出异常。
+      this.requestAccess('microphone', () => {
+        const windows = location.hostname === 'liteprompter.local' && global.chrome && global.chrome.webview;
+        let android = null;
+        if (!windows) {
+          const bridge = this._getNativeBridge();
+          try {
+            if (bridge && typeof bridge.startVoiceInput === 'function') android = bridge;
+          } catch (_) {}
+        }
+        const Audio = global.AudioContext || global.webkitAudioContext;
+        if (!android && (!Audio || !navigator.mediaDevices || !navigator.mediaDevices.getUserMedia)) {
+          this.showToast('当前环境无法采音，请使用客户端或 HTTPS / localhost');
+          return;
+        }
+        this.startVoice(Audio, android);
+      });
+    }
+
+    beginFollowing(session, gate) {
+      clearTimeout(session.timer);
+      session.gate = gate;
+      this.voiceLabel.textContent = '等待读稿';
+      this.btnVoice.title = '关闭语音跟随并释放麦克风';
+      this.togglePlay(true);
+    }
+
+    startNativeInput(session) {
+      session.id = ++this.voiceSequence;
+      NS.onVoiceFrame = (id, level, clarity) => {
+        if (this.voice !== session || session.id !== id) return;
+        if (clarity < 0) {
+          this.pause();
+          const reason = {
+            '-1': '请在系统设置 → 应用 → 轻词提词器 → 权限中允许麦克风',
+            '-2': '无法打开录音设备，请关闭占用麦克风的应用后重试',
+            '-3': '系统采音中断，请检查麦克风隐私开关后重试',
+            '-4': '所有采音配置均无信号，请检查系统麦克风开关或录音占用'
+          };
+          this.showToast(reason[clarity]);
+          return;
+        }
+        const now = performance.now();
+        if (!session.gate) {
+          session.lastSignal = now;
+          this.beginFollowing(session, new VoiceGate());
+        }
+        session.gate.observe(now, level, clarity);
+        if (level > -96) session.lastSignal = now;
+        if (now - session.lastSignal > 5000 && !session.warned) {
+          session.warned = true;
+          this.showToast('麦克风持续无信号，请检查系统麦克风开关或录音占用');
+        }
+      };
+      session.native.startVoiceInput(session.id);
+    }
+
+    async startVoice(Audio, native) {
+      if (!this.isOpen || document.hidden || this.voice) return;
+      this.pause();
+      const session = { native };
+      this.voice = session;
+      this.btnVoice.setAttribute('aria-pressed', 'true');
+      this.voiceLabel.textContent = '连接中';
+      session.timer = setTimeout(() => {
+        if (this.voice !== session) return;
+        this.pause();
+        this.showToast('麦克风连接超时，已停止语音跟随，请重试');
+      }, 15000);
+      try {
+        if (native) {
+          this.startNativeInput(session);
+          return;
+        }
+        session.context = new Audio();
+        const resumed = session.context.resume();
+        const capture = navigator.mediaDevices.getUserMedia({
+          audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true }
+        }).then(stream => {
+          if (this.voice !== session) {
+            stream.getTracks().forEach(track => track.stop());
+            return;
+          }
+          session.stream = stream;
+          const track = stream.getAudioTracks()[0];
+          if (!track || track.readyState === 'ended') throw new Error('缺少可用音轨');
+          track.onended = () => {
+            if (this.voice !== session) return;
+            this.pause();
+            this.showToast('麦克风已断开，语音跟随已停止');
+          };
+        });
+        await Promise.all([resumed, capture]);
+        if (this.voice !== session) return;
+        if (document.hidden) {
+          this.pause();
+          return;
+        }
+        if (session.context.state !== 'running') throw new Error('音频未就绪');
+        this.beginFollowing(session, new VoiceGate(new BrowserVoice(session.context, session.stream)));
+      } catch (error) {
+        if (this.voice !== session) return;
+        this.pause();
+        this.showToast(error.name === 'NotAllowedError'
+          ? '未获麦克风权限，请在系统或浏览器设置中允许后重试'
+          : '无法启动麦克风，请检查设备连接或占用情况');
+      }
+    }
+
+    stopVoice() {
+      const session = this.voice;
+      if (!session) return;
+      this.voice = null;
+      clearTimeout(session.timer);
+      if (session.native) {
+        NS.onVoiceFrame = () => {};
+        session.native.stopVoiceInput(session.id);
+      }
+      if (session.stream) session.stream.getTracks().forEach(track => track.stop());
+      if (session.context) session.context.close().catch(() => {});
+      this.btnVoice.setAttribute('aria-pressed', 'false');
+      this.btnVoice.classList.remove('speaking');
+      this.voiceLabel.textContent = '语音跟随';
+      this.btnVoice.title = '检测到人声时按设定速度滚动，停顿时停止';
+    }
+
     togglePlay(allowCountdown) {
+      if (this.voice && !this.voice.gate) {
+        this.pause();
+        return;
+      }
       if (this.countdownActive) {
         this.cancelCountdown();
         this.startPlayingImmediately();
@@ -694,6 +942,8 @@
     }
 
     pause() {
+      this.cancelCountdown();
+      this.stopVoice();
       this.isPlaying = false;
       if (this.rafId) {
         cancelAnimationFrame(this.rafId);
@@ -708,7 +958,14 @@
       const dt = Math.min(0.1, Math.max(0, (timestamp - this.lastFrameTime) / 1000));
       this.lastFrameTime = timestamp;
 
-      const nextY = this.scrollY + this._pxPerSecond() * dt;
+      // 人声只控制启停，滚动速度与普通播放共用同一设置。
+      const speaking = !this.voice || this.voice.gate.isSpeaking(timestamp);
+      if (this.voice && speaking !== this.voice.speaking) {
+        this.voice.speaking = speaking;
+        this.btnVoice.classList.toggle('speaking', speaking);
+        this.voiceLabel.textContent = speaking ? '跟随中' : '等待读稿';
+      }
+      const nextY = this.scrollY + (speaking ? this._pxPerSecond() * dt : 0);
       if (nextY >= this.maxScroll) {
         this.setScrollY(this.maxScroll);
         this.pause();
@@ -716,7 +973,7 @@
         return;
       }
 
-      this.setScrollY(nextY);
+      if (speaking) this.setScrollY(nextY);
       this.rafId = requestAnimationFrame((ts) => this._loop(ts));
     }
 
@@ -735,7 +992,6 @@
     }
 
     resetScroll() {
-      this.cancelCountdown();
       this.pause();
       this.setScrollY(0);
       this.showToast('已回到稿件开头');
@@ -802,7 +1058,7 @@
 
     scheduleHudHide() {
       if (this.hudTimer) clearTimeout(this.hudTimer);
-      if (this.hudPinned || this._hasOpenDrawer() || !this.isPlaying) return;
+      if (this.voice || this.hudPinned || this._hasOpenDrawer() || !this.isPlaying) return;
       this.hudTimer = setTimeout(() => {
         if (this.isPlaying && !this.hudPinned && !this._hasOpenDrawer()) {
           this._setHudHiddenState(true);
@@ -989,7 +1245,7 @@
       } else if (key === 'Escape') {
         e.preventDefault();
         if (this._hasOpenDrawer()) this.closeDrawers();
-        else if (this.countdownActive) this.cancelCountdown();
+        else if (this.countdownActive) this.pause();
         else this.close();
       } else if (key === 'ArrowRight' || key === '+' || key === '=') {
         e.preventDefault();

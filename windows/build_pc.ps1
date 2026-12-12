@@ -138,9 +138,25 @@ $IconSrc = Join-Path $ProjectRoot "assets\icon-512.png"
 $IcoPath = Join-Path $BuildDir "app.ico"
 $icoPy = @"
 import sys
-from PIL import Image
-im = Image.open(sys.argv[1]).convert('RGBA')
-im.save(sys.argv[2], format='ICO', sizes=[(16,16),(24,24),(32,32),(48,48),(64,64),(128,128),(256,256)])
+from pathlib import Path
+from xml.etree import ElementTree
+from PIL import Image, ImageDraw
+source = Path(sys.argv[1])
+im = Image.open(source).convert('RGBA')
+# ICO 沿用 SVG 外轮廓，排除为平板启动图标铺设的矩形底色。
+rect = ElementTree.parse(source.with_name('icon.svg')).find('{http://www.w3.org/2000/svg}rect')
+x, y, w, h, radius = [int(rect.get(k)) for k in ('x','y','width','height','rx')]
+edge = int(rect.get('stroke-width')) // 2
+mask = Image.new('L', (2048, 2048))
+bounds = (x-edge, y-edge, x+w+edge, y+h+edge)
+ImageDraw.Draw(mask).rounded_rectangle(tuple(n*4 for n in bounds), (radius+edge)*4, fill=255)
+sizes = [(n,n) for n in (16,24,32,48,64,128,256)]
+icons = []
+for size in sizes:
+    icon = im.resize(size, Image.Resampling.LANCZOS)
+    icon.putalpha(mask.resize(size, Image.Resampling.BOX))
+    icons.append(icon)
+icons[-1].save(sys.argv[2], format='ICO', sizes=sizes, append_images=icons[:-1])
 "@
 & $pythonExe -B -c $icoPy $IconSrc $IcoPath
 if ($LASTEXITCODE -ne 0 -or -not (Test-Path $IcoPath)) {
@@ -231,6 +247,7 @@ Write-Host "[5/6] 编译卸载程序 (Uninstall.exe) 并压缩应用载荷..."
 if ($LASTEXITCODE -ne 0 -or -not (Test-Path $UninstallExe)) {
     throw "编译 Uninstall.exe 失败"
 }
+Copy-Item -LiteralPath $IcoPath -Destination (Join-Path $PayloadDir 'LitePrompter.ico')
 Sign-ReleaseExecutable $MainExe
 Sign-ReleaseExecutable $UninstallExe
 
@@ -252,4 +269,4 @@ $item = Get-Item $OutSetup
 $kb = [math]::Round($item.Length / 1024.0, 1)
 Write-Host ""
 Write-Host "Windows PC 安装包构建成功: $($item.FullName) ($kb KiB / $($item.Length) 字节)"
-Write-Host "载荷内含文件: LitePrompter.exe, Uninstall.exe, WebView2Loader.dll, Microsoft.Web.WebView2.*.dll"
+Write-Host "载荷内含文件: LitePrompter.ico, LitePrompter.exe, Uninstall.exe, WebView2Loader.dll, Microsoft.Web.WebView2.*.dll"

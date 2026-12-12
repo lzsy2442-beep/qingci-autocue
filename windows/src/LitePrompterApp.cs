@@ -207,6 +207,12 @@ namespace LitePrompterDesktop
 
             Shown += OnFormShown;
             Deactivate += OnFormDeactivate;
+            Resize += delegate {
+                if (WindowState == FormWindowState.Minimized)
+                {
+                    FlushWebViewAsync();
+                }
+            };
             FormClosing += OnFormClosing;
         }
 
@@ -421,7 +427,15 @@ namespace LitePrompterDesktop
 
         private void OnPermissionRequested(object sender, CoreWebView2PermissionRequestedEventArgs e)
         {
-            // 纯本地应用：剪贴板由桥接通道处理，拒绝定位/通知/摄像头等无关网页权限请求
+            Uri origin;
+            if (e.PermissionKind == CoreWebView2PermissionKind.Microphone &&
+                HasTrustedDocument() && Uri.TryCreate(e.Uri, UriKind.Absolute, out origin) && IsTrustedUri(origin))
+            {
+                // 页面按本机权限偏好确认，授权仅用于本次请求。
+                e.SavesInProfile = false;
+                e.State = CoreWebView2PermissionState.Allow;
+                return;
+            }
             if (e.PermissionKind != CoreWebView2PermissionKind.ClipboardRead)
             {
                 e.State = CoreWebView2PermissionState.Deny;
@@ -440,7 +454,8 @@ namespace LitePrompterDesktop
                 if (_webView != null && _webView.CoreWebView2 != null)
                 {
                     await _webView.CoreWebView2.ExecuteScriptAsync(
-                        "(function(){ if(window.LitePrompter && window.LitePrompter.flushForNativeLifecycle){ return window.LitePrompter.flushForNativeLifecycle(); } return false; })()"
+                        "window.LitePrompter && window.LitePrompter.flushForNativeLifecycle(false, " +
+                        (WindowState == FormWindowState.Minimized ? "true" : "false") + ")"
                     );
                 }
             }

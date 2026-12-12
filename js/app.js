@@ -8,7 +8,7 @@
   const NS = (global.LitePrompter = global.LitePrompter || {});
   const MAX_IMPORT_BYTES = 2 * 1024 * 1024;
   const MAX_DOCX_IMPORT_BYTES = 10 * 1024 * 1024;
-  const EXPECTED_SW_VERSION = 'v1.5.5';
+  const EXPECTED_SW_VERSION = 'v1.7.2';
 
   const state = {
     scripts: [],
@@ -98,6 +98,7 @@
       updateSettings: (patch) => updateSettings(patch),
       resetSettings: () => resetAllSettings(),
       showToast: showToast,
+      requestAccess: requestAccess,
       onClose: () => {
         syncQuickBar();
         applyUiTheme(state.settings.uiTheme);
@@ -200,6 +201,8 @@
 
     dom.shortcutsModal = $('shortcutsModal');
 
+    dom.accessModal = $('accessModal');
+    dom.accessSettings = $('permissionSettings');
     dom.confirmModal = $('confirmModal');
     dom.confirmTitle = $('confirmTitle');
     dom.confirmMessage = $('confirmMessage');
@@ -210,6 +213,22 @@
   }
 
   function bindEvents() {
+    $('accessDeny').addEventListener('click', () => finishAccess('deny'));
+    $('accessOnce').addEventListener('click', () => finishAccess('once'));
+    $('accessAlways').addEventListener('click', () => finishAccess('always'));
+    dom.accessSettings.addEventListener('click', (event) => {
+      const button = event.target.closest('button[data-access]');
+      if (!button || !Object.prototype.hasOwnProperty.call(accessTypes, button.dataset.access)) return;
+      const kind = button.dataset.access;
+      try {
+        localStorage.removeItem('liteprompter.access.' + kind);
+        updateAccessSettings();
+        showToast('已撤销' + accessTypes[kind][0] + '授权');
+      } catch (_) {
+        showToast('无法撤销权限，请检查本机存储设置');
+      }
+    });
+
     dom.btnToggleSidebar.addEventListener('click', toggleSidebar);
     dom.sidebarBackdrop.addEventListener('click', () => setSidebarCollapsed(true));
 
@@ -235,8 +254,17 @@
       }
     });
 
-    dom.btnPasteNewScript.addEventListener('click', handleDirectPasteNewScript);
-    dom.btnQuickPaste.addEventListener('click', openPasteModal);
+    document.addEventListener('paste', handleManualPaste);
+    document.addEventListener('input', cancelPendingPaste, true);
+    document.addEventListener('pointerdown', cancelPendingPaste, true);
+    dom.btnPasteNewScript.addEventListener('click', () => requestAccess('clipboard', handleDirectPasteNewScript));
+    dom.btnQuickPaste.addEventListener('click', () => {
+      requestAccess('clipboard', async () => {
+        const result = await readForPaste();
+        if (result) openPasteModal(result);
+      },
+        () => openPasteModal({ ok: true, text: '' }));
+    });
 
     dom.searchInput.addEventListener('input', () => {
       state.searchQuery = dom.searchInput.value.trim().toLowerCase();
@@ -452,19 +480,23 @@
       dragCounter = 0;
       dom.dropOverlay.hidden = true;
       const file = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
-      if (file) importLocalTextFile(file);
+      if (file) requestAccess('file', () => importLocalTextFile(file));
     });
 
-    dom.btnReadClipboardDirect.addEventListener('click', async () => {
-      const res = await readClipboardTextSafe();
+    dom.btnReadClipboardDirect.addEventListener('click', () => requestAccess('clipboard', readIntoPasteArea));
+    async function readIntoPasteArea() {
+      const original = dom.pasteTextarea.value;
+      const res = await readForPaste();
+      if (!res || state.activeModal !== dom.pasteModal || dom.pasteTextarea.value !== original) return;
       if (res.ok) {
         dom.pasteTextarea.value = res.text;
         showToast(res.text ? '已读取系统剪贴板' : '剪贴板当前为空');
       } else {
+        allowNextPaste(dom.pasteTextarea);
         showToast(res.reason || '请直接在下方输入框内长按粘贴或按 Ctrl+V');
         dom.pasteTextarea.focus();
       }
-    });
+    }
     dom.btnClearPasteArea.addEventListener('click', () => {
       dom.pasteTextarea.value = '';
       dom.pasteTextarea.focus();
@@ -476,6 +508,7 @@
     dom.btnImportExport.addEventListener('click', () => {
       refreshHealthFlagsFromDisk();
       syncStorageMaintenanceUi();
+      updateAccessSettings();
       openModal(dom.ioModal);
     });
     if (dom.btnRepairIndex) {
@@ -484,21 +517,11 @@
     if (dom.btnRecoverOrphans) {
       dom.btnRecoverOrphans.addEventListener('click', handleRecoverOrphans);
     }
-    dom.btnImportTextFile.addEventListener('click', () => dom.fileImportText.click());
-    dom.fileImportText.addEventListener('change', () => {
-      const file = dom.fileImportText.files && dom.fileImportText.files[0];
-      if (file) importLocalTextFile(file);
-      dom.fileImportText.value = '';
-    });
+    bindFilePicker(dom.btnImportTextFile, dom.fileImportText, importLocalTextFile);
     dom.btnExportTxt.addEventListener('click', () => exportCurrentScript('txt'));
     dom.btnExportMd.addEventListener('click', () => exportCurrentScript('md'));
     dom.btnBackupJson.addEventListener('click', exportFullBackup);
-    dom.btnRestoreJson.addEventListener('click', () => dom.fileRestoreJson.click());
-    dom.fileRestoreJson.addEventListener('change', () => {
-      const file = dom.fileRestoreJson.files && dom.fileRestoreJson.files[0];
-      if (file) restoreBackupFile(file);
-      dom.fileRestoreJson.value = '';
-    });
+    bindFilePicker(dom.btnRestoreJson, dom.fileRestoreJson, restoreBackupFile);
 
     dom.btnShortcutsHelp.addEventListener('click', () => openModal(dom.shortcutsModal));
 
@@ -509,7 +532,7 @@
       });
     });
 
-    [dom.pasteModal, dom.ioModal, dom.shortcutsModal, dom.confirmModal].forEach((backdrop) => {
+    [dom.accessModal, dom.pasteModal, dom.ioModal, dom.shortcutsModal, dom.confirmModal].forEach((backdrop) => {
       backdrop.addEventListener('click', (e) => {
         if (e.target === backdrop) closeModal(backdrop, { asCancel: true });
       });
@@ -598,7 +621,7 @@
     const nb = getNativeBridge();
     if (nb && typeof nb.getPlatform === 'function') {
       try {
-        if (['windows', 'macos', 'linux'].includes(nb.getPlatform())) return '本机';
+        if (nb.getPlatform() === 'windows') return '本机';
       } catch (_) {}
     }
     return '平板';
@@ -1180,15 +1203,23 @@
     const result = cleanupExitDraft(id, seq);
     if (result.ok) return;
     const draft = state.exitDrafts.get(id);
-    if (draft.cleanupPending) return;
+    if (draft.retryScheduled) return;
     draft.cleanupPending = true;
     showToast('正文已保存，旧恢复副本清理失败，将重试');
-    setTimeout(() => {
+    draft.retryScheduled = true;
+    let attempts = 0;
+    function retry() {
       if (state.exitDrafts.get(id) !== draft) return;
-      if (cleanupExitDraft(id, seq).ok && !state.dirtyIds.size) {
-        setSaveStatus('saved', '已本地保存');
+      if (cleanupExitDraft(id, seq).ok) {
+        if (!state.dirtyIds.size) setSaveStatus('saved', '已本地保存');
+      } else if (++attempts < 4) {
+        setTimeout(retry, 2000 * 2 ** attempts);
+      } else {
+        draft.retryScheduled = false;
+        showToast('旧恢复副本仍待清理，下次保存时将重试');
       }
-    }, 2000);
+    }
+    setTimeout(retry, 2000);
   }
 
   function removeDraftCopies(id) {
@@ -1474,6 +1505,10 @@
   function handleCrossTabStorage(e) {
     if (!e) return;
 
+    if (e.key === null || e.key.startsWith('liteprompter.access.')) {
+      updateAccessSettings();
+      if (e.key !== null) return;
+    }
     // 处理另一标签页调用 localStorage.clear()（e.key === null）
     if (e.key === null) {
       const preserved = state.scripts.filter(
@@ -2039,6 +2074,72 @@
   }
 
   /* ==================== 剪贴板粘贴与复制 ==================== */
+  let nextPaste = null;
+  let pasteRevision = 0;
+
+  function cancelPendingPaste() {
+    pasteRevision++;
+  }
+
+  // 系统剪贴板请求可能在用户切换稿件、编辑或打开其他弹窗后才返回。
+  async function readForPaste() {
+    const revision = ++pasteRevision;
+    const scriptId = state.activeId;
+    const result = await readClipboardTextSafe();
+    if (revision !== pasteRevision || scriptId !== state.activeId || prompter.isOpen) return null;
+    return result;
+  }
+
+  function allowNextPaste(field) {
+    nextPaste = { field, expires: performance.now() + 30000 };
+    field.addEventListener('blur', () => {
+      if (nextPaste && nextPaste.field === field) nextPaste = null;
+    }, { once: true });
+  }
+
+  function handleManualPaste(event) {
+    const field = event.target;
+    if (!(field instanceof Element) || !field.matches('textarea, input[type="text"], input[type="search"]') || field.readOnly || field.disabled) return;
+    const grant = nextPaste;
+    nextPaste = null;
+    if (event.isTrusted && grant && grant.field === field && performance.now() < grant.expires) return;
+    if (hasAccess('clipboard')) return;
+    event.preventDefault();
+    const scriptId = state.activeId;
+    const value = field.value;
+    const start = field.selectionStart;
+    const end = field.selectionEnd;
+    requestAccess('clipboard', async () => {
+      field.focus();
+      field.setSelectionRange(start, end);
+      const result = await readForPaste();
+      if (!result) return;
+      const active = document.activeElement;
+      if (!field.isConnected || field.closest('[hidden], [inert]') ||
+          (active !== field && active !== document.body) || scriptId !== state.activeId ||
+          field.value !== value || field.selectionStart !== start || field.selectionEnd !== end) {
+        showToast('编辑位置已变化，已取消本次粘贴');
+        return;
+      }
+      field.focus();
+      if (!result.ok) {
+        allowNextPaste(field);
+        showToast('请在 30 秒内再次按 Ctrl+V 或长按粘贴');
+        return;
+      }
+      if (!result.text) {
+        showToast('剪贴板当前为空');
+        return;
+      }
+      field.setSelectionRange(start, end);
+      if (!document.execCommand('insertText', false, result.text)) {
+        const limit = field.maxLength < 0 ? result.text.length : Math.max(0, field.maxLength - value.length + end - start);
+        field.setRangeText(result.text.slice(0, limit), start, end, 'end');
+        field.dispatchEvent(new Event('input', { bubbles: true }));
+      }
+    });
+  }
+
   async function readClipboardTextSafe() {
     const nb = getNativeBridge();
     if (nb && typeof nb.readClipboard === 'function') {
@@ -2103,9 +2204,8 @@
     else showToast('自动复制受限，请在编辑框内全选手动复制');
   }
 
-  async function openPasteModal() {
+  function openPasteModal(res) {
     dom.pasteTextarea.value = '';
-    const res = await readClipboardTextSafe();
     if (res.ok && res.text && res.text.trim()) {
       dom.pasteTextarea.value = res.text;
       dom.pasteModalHint.textContent = '已自动读取系统剪贴板内容，请选择导入方式（也可在此微调后再应用）：';
@@ -2115,10 +2215,12 @@
       dom.pasteModalHint.textContent = '请点击「读取剪贴板」，或直接在下方输入框内长按粘贴 / Ctrl+V：';
     }
     openModal(dom.pasteModal);
+    if (!res.ok) allowNextPaste(dom.pasteTextarea);
   }
 
   async function handleDirectPasteNewScript() {
-    const res = await readClipboardTextSafe();
+    const res = await readForPaste();
+    if (!res) return;
     if (res.ok && res.text && res.text.trim()) {
       const created = await createAndSelectScript({
         title: NS.Parser.deriveTitleFromText(res.text),
@@ -2128,7 +2230,7 @@
       if (isNarrowScreen()) setSidebarCollapsed(true);
       if (created.saved) showToast('已从剪贴板新建提词稿');
     } else {
-      openPasteModal();
+      openPasteModal(res);
     }
   }
 
@@ -2468,6 +2570,7 @@
 
   /* ==================== 启动提词 ==================== */
   async function startPrompter() {
+    cancelPendingPaste();
     if (prompter && prompter.isOpen) return;
     if (state.busyAction) {
       showToast('正在保存处理中，请稍候…');
@@ -2521,11 +2624,27 @@
       dom.studioView.inert = modalOpen || prompterIsOpen;
     }
     if (dom.prompterOverlay) {
-      dom.prompterOverlay.inert = modalOpen;
+      const inside = modalOpen && dom.prompterOverlay.contains(state.activeModal);
+      dom.prompterOverlay.inert = modalOpen && !inside;
+      if (inside) {
+        prompter.showHud(false);
+        for (const child of dom.prompterOverlay.children) {
+          if (child === state.activeModal || child === dom.toastContainer || child.inert) continue;
+          child.inert = true;
+          child.dataset.accessBlocked = 'true';
+        }
+      } else {
+        dom.prompterOverlay.querySelectorAll('[data-access-blocked]').forEach(child => {
+          child.inert = false;
+          delete child.dataset.accessBlocked;
+        });
+      }
     }
   }
 
   function openModal(el) {
+    cancelPendingPaste();
+    if (state.activeModal === dom.accessModal && el !== dom.accessModal) pendingAccess = null;
     if (state.activeModal && state.activeModal !== el) {
       const prevModal = state.activeModal;
       prevModal.hidden = true;
@@ -2545,6 +2664,7 @@
     setTimeout(() => {
       if (state.activeModal !== el) return;
       const preferred =
+        el.querySelector('#accessDeny') ||
         el.querySelector('textarea:not([disabled])') ||
         el.querySelector('.btn-primary:not([disabled])') ||
         getFocusableElements(el)[0];
@@ -2555,11 +2675,18 @@
   }
 
   function closeModal(el, opts) {
+    cancelPendingPaste();
     if (!el) return;
+    if (el === dom.accessModal && pendingAccess) {
+      pendingAccess.denied = null;
+      finishAccess('deny');
+      return;
+    }
     const asCancel = Boolean(opts && opts.asCancel);
     el.hidden = true;
 
     let cancelCb = null;
+    if (el === dom.pasteModal) nextPaste = null;
     if (el === dom.confirmModal) {
       cancelCb = asCancel ? state.confirmCancelCallback : null;
       state.confirmCallback = null;
@@ -2584,6 +2711,83 @@
     }
   }
 
+  const accessTypes = {
+    file: ['文件', '允许读取本地文件吗？', '轻词只读取你选择或拖入的文稿和备份，用于本机导入或恢复。文件不会上传。'],
+    clipboard: ['剪贴板', '允许读取剪贴板吗？', '轻词将读取剪贴板中的文字，用于粘贴或新建本地稿件。'],
+    microphone: ['麦克风', '允许使用麦克风吗？', '仅在本机检测人声。说话时按设定速度滚动，停顿时停止。音频不会保存或上传。暂停或退出提词即关闭麦克风。']
+  };
+  let pendingAccess = null;
+
+  function hasAccess(kind) {
+    try {
+      return localStorage.getItem('liteprompter.access.' + kind) === 'always';
+    } catch (_) {
+      return false;
+    }
+  }
+
+  function updateAccessSettings() {
+    dom.accessSettings.querySelectorAll('[data-access]').forEach(button => {
+      const kind = button.dataset.access;
+      const allowed = hasAccess(kind);
+      button.disabled = !allowed;
+      button.textContent = accessTypes[kind][0] + (allowed ? ' · 撤销允许' : ' · 每次询问');
+    });
+  }
+
+  function requestAccess(kind, action, denied) {
+    if (pendingAccess) return;
+    if (hasAccess(kind)) {
+      action();
+      return;
+    }
+    const [, title, purpose] = accessTypes[kind];
+    $('accessTitle').textContent = title;
+    $('accessPurpose').textContent = purpose;
+    pendingAccess = { kind, action, denied, previous: state.activeModal };
+    // 全屏元素外的普通弹窗不会显示。
+    const host = kind === 'microphone' ? dom.prompterOverlay : document.body;
+    host.appendChild(dom.accessModal);
+    openModal(dom.accessModal);
+  }
+
+  function finishAccess(choice) {
+    if (!pendingAccess) return;
+    const { kind, action, denied, previous } = pendingAccess;
+    pendingAccess = null;
+    closeModal(dom.accessModal);
+    if (previous) openModal(previous);
+    if (choice === 'deny') {
+      if (denied) denied();
+      if (kind === 'microphone' && prompter.isPlaying) prompter.scheduleHudHide();
+      return;
+    }
+    if (choice === 'always') {
+      try {
+        localStorage.setItem('liteprompter.access.' + kind, 'always');
+      } catch (_) {
+        showToast('无法保存权限，仅允许本次使用');
+      }
+      updateAccessSettings();
+    }
+    // 保持在授权按钮的用户手势内，供文件选择器、剪贴板和 Web Audio 使用。
+    action();
+  }
+
+  function bindFilePicker(button, input, read) {
+    button.addEventListener('click', () => requestAccess('file', () => {
+      input.value = '';
+      input.oncancel = () => { input.onchange = null; };
+      input.onchange = () => {
+        input.onchange = null;
+        const file = input.files[0];
+        input.value = '';
+        if (file) read(file);
+      };
+      input.click();
+    }));
+  }
+
   function openConfirm(title, message, onOk, onCancel) {
     dom.confirmTitle.textContent = title;
     dom.confirmMessage.textContent = message;
@@ -2596,6 +2800,8 @@
     const el = document.createElement('div');
     el.className = 'toast';
     el.textContent = message;
+    const fullscreen = document.fullscreenElement || document.webkitFullscreenElement;
+    (fullscreen === dom.prompterOverlay ? fullscreen : document.body).appendChild(dom.toastContainer);
     dom.toastContainer.appendChild(el);
     setTimeout(() => {
       el.style.opacity = '0';
@@ -2746,7 +2952,8 @@
     }
   }
 
-  NS.flushForNativeLifecycle = function (closing) {
+  NS.flushForNativeLifecycle = function (closing, background) {
+    if (prompter && prompter.voice && (closing || background)) prompter.pause();
     const failures = flushAllDirtyScriptsSync();
     if (closing && failures.length) {
       const failed = state.scripts.find(script => script.id === failures[0].id);
@@ -2764,7 +2971,7 @@
       if (typeof prompter._hasOpenDrawer === 'function' && prompter._hasOpenDrawer()) {
         prompter.closeDrawers();
       } else if (prompter.countdownActive) {
-        prompter.cancelCountdown();
+        prompter.pause();
       } else {
         prompter.close();
       }

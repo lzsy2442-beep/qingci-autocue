@@ -333,7 +333,7 @@ namespace LitePrompterSetup
                     }
                 }
 
-                StopRunningApp(targetDir);
+                InstallFiles.RequireAppClosed(targetDir);
                 Directory.CreateDirectory(targetDir);
                 Directory.CreateDirectory(backup);
                 foreach (string name in InstallFiles.Payload)
@@ -475,7 +475,8 @@ namespace LitePrompterSetup
                 scType.InvokeMember("TargetPath", BindingFlags.SetProperty, null, shortcut, new object[] { targetPath });
                 scType.InvokeMember("WorkingDirectory", BindingFlags.SetProperty, null, shortcut, new object[] { workingDir });
                 scType.InvokeMember("Description", BindingFlags.SetProperty, null, shortcut, new object[] { description });
-                scType.InvokeMember("IconLocation", BindingFlags.SetProperty, null, shortcut, new object[] { targetPath + ",0" });
+                string icon = Path.Combine(workingDir, "LitePrompter.ico");
+                scType.InvokeMember("IconLocation", BindingFlags.SetProperty, null, shortcut, new object[] { icon + ",0" });
                 scType.InvokeMember("Save", BindingFlags.InvokeMethod, null, shortcut, null);
             }
             finally
@@ -484,36 +485,6 @@ namespace LitePrompterSetup
             }
         }
 
-        private static void StopRunningApp(string installDir)
-        {
-            try
-            {
-                string targetExe = Path.GetFullPath(Path.Combine(installDir, "LitePrompter.exe"));
-                Process[] procs = Process.GetProcessesByName("LitePrompter");
-                foreach (Process p in procs)
-                {
-                    try
-                    {
-                        string pPath = "";
-                        try { pPath = p.MainModule.FileName; } catch { }
-                        if (!string.IsNullOrEmpty(pPath) &&
-                            string.Equals(Path.GetFullPath(pPath), targetExe, StringComparison.OrdinalIgnoreCase))
-                        {
-                            p.CloseMainWindow();
-                            if (!p.WaitForExit(1500))
-                            {
-                                p.Kill();
-                                p.WaitForExit(1500);
-                            }
-                        }
-                    }
-                    catch { }
-                    finally { p.Dispose(); }
-                }
-                Thread.Sleep(200);
-            }
-            catch { }
-        }
 
         private static void LaunchInstalledApp(string targetDir)
         {

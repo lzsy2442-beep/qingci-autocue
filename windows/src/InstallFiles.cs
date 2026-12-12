@@ -1,5 +1,6 @@
 using System;
 using System.IO;
+using System.Diagnostics;
 using Microsoft.Win32;
 
 namespace LitePrompterSetup
@@ -10,11 +11,39 @@ namespace LitePrompterSetup
 
         public static readonly string[] Payload = {
             "LitePrompter.exe",
+            "LitePrompter.ico",
             "Uninstall.exe",
             "WebView2Loader.dll",
             "Microsoft.Web.WebView2.Core.dll",
             "Microsoft.Web.WebView2.WinForms.dll"
         };
+
+        public static void RequireAppClosed(string directory)
+        {
+            string target = Path.GetFullPath(Path.Combine(directory, "LitePrompter.exe"));
+            Process[] processes = Process.GetProcessesByName("LitePrompter");
+            try
+            {
+                foreach (Process process in processes)
+                {
+                    string path;
+                    try { path = process.MainModule.FileName; }
+                    catch (Exception)
+                    {
+                        try { if (process.HasExited) continue; }
+                        catch (System.ComponentModel.Win32Exception) { }
+                        catch (InvalidOperationException) { }
+                        throw new IOException("无法确认提词器是否已关闭，请保存稿件并关闭后重试。");
+                    }
+                    if (string.Equals(path, target, StringComparison.OrdinalIgnoreCase))
+                        throw new IOException("轻词提词器仍在运行，请先保存或导出稿件，关闭应用后重试。");
+                }
+            }
+            finally
+            {
+                foreach (Process process in processes) process.Dispose();
+            }
+        }
 
         public static bool IsRegistered(string directory)
         {

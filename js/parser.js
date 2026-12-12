@@ -175,13 +175,15 @@
       }
     }
 
-    if (chunks.length === 0) {
+    const empty = chunks.length === 0;
+    if (empty) {
       chunks.push('<p class="prompter-para">（当前稿件内容为空，请返回编辑区输入或粘贴提词内容）</p>');
     } else {
       chunks.push('<div class="prompter-end-marker">— 本篇提词结束 —</div>');
     }
 
     return {
+      empty,
       html: chunks.join(''),
       chapters: chapters
     };

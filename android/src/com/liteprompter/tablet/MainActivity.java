@@ -21,6 +21,7 @@ import android.view.WindowManager;
 import android.webkit.JavascriptInterface;
 import android.webkit.ValueCallback;
 import android.webkit.WebChromeClient;
+import android.content.pm.PackageManager;
 import android.webkit.WebResourceRequest;
 import android.webkit.WebResourceResponse;
 import android.webkit.WebSettings;
@@ -92,6 +93,10 @@ public class MainActivity extends Activity {
     private WebView webView;
     private ClipboardManager clipboardManager;
     private ValueCallback<Uri[]> filePathCallback;
+    private static final int MIC_REQUEST = 1002;
+    private VoiceInput voiceInput;
+    private boolean captureStarted;
+    private boolean awaitingPermission;
     private volatile boolean isImmersiveFullscreen = false;
     private volatile boolean isLightSystemBars = false;
     private volatile boolean isActivityPaused = false;
@@ -175,6 +180,7 @@ public class MainActivity extends Activity {
             @Override
             public void onPageStarted(WebView view, String url, android.graphics.Bitmap favicon) {
                 currentTopUrl = url != null ? url : "";
+                stopVoiceInput();
                 super.onPageStarted(view, url, favicon);
             }
 
@@ -256,6 +262,53 @@ public class MainActivity extends Activity {
         });
     }
 
+    private void stopVoiceInput() {
+        if (voiceInput != null) voiceInput.stop();
+        voiceInput = null;
+        captureStarted = false;
+    }
+
+    private void emitVoiceFrame(VoiceInput input, double level, double clarity) {
+        runOnUiThread(() -> {
+            if (input != voiceInput || webView == null || !START_URL.equals(currentTopUrl)) return;
+            if (clarity < 0) stopVoiceInput();
+            webView.evaluateJavascript("window.LitePrompter && window.LitePrompter.onVoiceFrame && "
+                    + "window.LitePrompter.onVoiceFrame(" + input.id + ","
+                    + level + "," + clarity + ")", null);
+        });
+    }
+
+    private void permissionDenied() {
+        if (voiceInput != null) emitVoiceFrame(voiceInput, 0, -1);
+    }
+
+    private void beginCapture() {
+        if (voiceInput == null || captureStarted || awaitingPermission || isActivityPaused) return;
+        if (!START_URL.equals(currentTopUrl) || isFinishing() || isDestroyed()) {
+            stopVoiceInput();
+            return;
+        }
+        if (checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            permissionDenied();
+            return;
+        }
+        captureStarted = true;
+        voiceInput.start();
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int code, String[] permissions, int[] results) {
+        super.onRequestPermissionsResult(code, permissions, results);
+        if (code != MIC_REQUEST) return;
+        awaitingPermission = false;
+        if (voiceInput == null) return;
+        if (results.length != 1 || results[0] != PackageManager.PERMISSION_GRANTED) {
+            permissionDenied();
+        } else {
+            beginCapture();
+        }
+    }
+
     private void setupBackHandler() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             getOnBackInvokedDispatcher().registerOnBackInvokedCallback(
@@ -294,11 +347,14 @@ public class MainActivity extends Activity {
     @Override
     protected void onPause() {
         isActivityPaused = true;
+        if (!awaitingPermission) stopVoiceInput();
         if (webView != null) {
             final WebView targetWv = webView;
             // 先执行 JS 同步落盘回调，落盘完成后再暂停 WebView，防止 webView.onPause() 抢先挂起脚本执行
             targetWv.evaluateJavascript(
-                    "(function(){ if(window.LitePrompter && window.LitePrompter.flushForNativeLifecycle){ return window.LitePrompter.flushForNativeLifecycle(); } return false; })()",
+                    // 系统授权弹窗也会触发 onPause，等待用户响应时保留启动流程。
+                    "window.LitePrompter && window.LitePrompter.flushForNativeLifecycle(false, " +
+                            (!awaitingPermission) + ")",
                     value -> {
                         if (isActivityPaused && webView == targetWv) {
                             targetWv.onPause();
@@ -312,6 +368,7 @@ public class MainActivity extends Activity {
     @Override
     protected void onStop() {
         if (isActivityPaused && webView != null) {
+            if (!awaitingPermission) stopVoiceInput();
             webView.onPause();
         }
         super.onStop();
@@ -323,6 +380,7 @@ public class MainActivity extends Activity {
         super.onResume();
         if (webView != null) {
             webView.onResume();
+            beginCapture();
         }
     }
 
@@ -333,7 +391,7 @@ public class MainActivity extends Activity {
             Uri[] results = null;
             if (resultCode == Activity.RESULT_OK && data != null) {
                 Uri uri = data.getData();
-                if (uri != null) {
+                if (uri != null && "content".equals(uri.getScheme()) && START_URL.equals(currentTopUrl)) {
                     results = new Uri[]{uri};
                 }
             }
@@ -423,6 +481,7 @@ public class MainActivity extends Activity {
 
     @Override
     protected void onDestroy() {
+        stopVoiceInput();
         if (filePathCallback != null) {
             filePathCallback.onReceiveValue(null);
             filePathCallback = null;
@@ -499,6 +558,35 @@ public class MainActivity extends Activity {
         @JavascriptInterface
         public boolean isNativeApp() {
             return isCallerTrusted();
+        }
+
+        @JavascriptInterface
+        public void startVoiceInput(int id) {
+            if (!START_URL.equals(currentTopUrl) || id <= 0) return;
+            runOnUiThread(() -> {
+                if (isActivityPaused || isDestroyed() || !START_URL.equals(currentTopUrl)) return;
+                MainActivity.this.stopVoiceInput();
+                voiceInput = new VoiceInput(id, MainActivity.this::emitVoiceFrame);
+                if (checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
+                    beginCapture();
+                } else if (!awaitingPermission) {
+                    awaitingPermission = true;
+                    try {
+                        requestPermissions(new String[]{android.Manifest.permission.RECORD_AUDIO}, MIC_REQUEST);
+                    } catch (RuntimeException error) {
+                        awaitingPermission = false;
+                        permissionDenied();
+                    }
+                }
+            });
+        }
+
+        @JavascriptInterface
+        public void stopVoiceInput(int id) {
+            if (!isCallerTrusted() || !START_URL.equals(currentTopUrl)) return;
+            runOnUiThread(() -> {
+                if (voiceInput != null && voiceInput.id == id) MainActivity.this.stopVoiceInput();
+            });
         }
 
         @JavascriptInterface

@@ -139,7 +139,7 @@
               <polyline points="17 8 12 3 7 8"></polyline>
               <line x1="12" y1="3" x2="12" y2="15"></line>
             </svg>
-            <p>松开即可导入 Word (.docx) / .txt / .md 提词稿</p>
+            <p>松开后导入 Word (.docx) / .txt / .md 提词稿</p>
           </div>
         </div>
 
@@ -326,6 +326,13 @@
     <!-- 底部紧凑悬浮玻璃 Dock -->
     <div id="prompterBottomHud" class="prompter-hud prompter-hud-bottom">
       <div class="progress-row">
+        <button id="btnVoice" class="hud-btn" type="button" aria-pressed="false" title="检测到人声时按设定速度滚动，停顿时停止">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
+            <rect x="9" y="2" width="6" height="13" rx="3"/>
+            <path d="M5 10v2a7 7 0 0 0 14 0v-2M12 19v3"/>
+          </svg>
+          <span>语音跟随</span>
+        </button>
         <input id="prompterProgress" class="progress-slider" type="range" min="0" max="1000" value="0" aria-label="提词进度" />
         <span id="prompterPercent" class="progress-pct">0%</span>
       </div>
@@ -576,6 +583,15 @@
             <input id="fileRestoreJson" type="file" accept=".json,application/json" hidden />
           </div>
         </div>
+        <div class="io-section">
+          <h4>权限管理</h4>
+          <p>点击已允许的权限可撤销，下次使用时重新询问。</p>
+          <div class="io-btn-row" id="permissionSettings">
+            <button class="btn btn-secondary btn-sm" data-access="file">文件</button>
+            <button class="btn btn-secondary btn-sm" data-access="clipboard">剪贴板</button>
+            <button class="btn btn-secondary btn-sm" data-access="microphone">麦克风</button>
+          </div>
+        </div>
       </div>
     </div>
   </div>
@@ -607,7 +623,7 @@
 
   <!-- 4. 轻量确认弹窗（替代浏览器原生 confirm） -->
   <div id="confirmModal" class="modal-backdrop" hidden>
-    <div class="modal-card modal-card-sm" role="dialog" aria-modal="true" aria-labelledby="confirmTitle">
+    <div class="modal-card modal-card-sm" role="dialog" aria-modal="true" aria-labelledby="confirmTitle" aria-describedby="confirmMessage">
       <div class="modal-header">
         <h3 id="confirmTitle">请确认</h3>
       </div>
@@ -617,6 +633,21 @@
       <div class="modal-footer">
         <button id="btnConfirmCancel" class="btn btn-secondary">取消</button>
         <button id="btnConfirmOk" class="btn btn-danger">确认</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="accessModal" class="modal-backdrop" hidden>
+    <div class="modal-card modal-card-sm" role="dialog" aria-modal="true" aria-labelledby="accessTitle" aria-describedby="accessPurpose accessHint">
+      <div class="modal-header"><h3 id="accessTitle"></h3></div>
+      <div class="modal-body">
+        <p class="confirm-text" id="accessPurpose"></p>
+        <p class="modal-hint" id="accessHint">「始终允许」仅在本机生效，可在「导入/导出 → 权限管理」中撤销。系统仍可能要求确认。</p>
+      </div>
+      <div class="modal-footer">
+        <button id="accessDeny" class="btn btn-ghost">禁止</button>
+        <button id="accessOnce" class="btn btn-primary">允许本次</button>
+        <button id="accessAlways" class="btn btn-secondary">始终允许</button>
       </div>
     </div>
   </div>
