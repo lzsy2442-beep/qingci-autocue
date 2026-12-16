@@ -1,32 +1,34 @@
 # 轻词提词器 · 项目交接
 
-## 当前基线 · v1.7.2
+## 当前基线 · v1.7.6
 
 轻词是纯本地提词器。Web/PWA、Windows 和 Android 共用一套静态页面，支持稿件编辑、Word 导入、全屏滚动提词、人声触发的定速滚动和本地备份。
 
 | 平台 | 交付与运行方式 |
 | --- | --- |
 | Web / iPad | 直接打开 `index.html`，或通过静态服务访问。PWA 离线缓存需要 HTTPS 或 localhost。本机预览双击 `启动本地服务.bat`，默认端口为 8088。 |
-| Windows 10/11 x64 | `轻词提词器-v1.7.2-Windows-Setup.exe`，依赖 Edge WebView2 Runtime。当前安装包未做 Authenticode 签名。 |
-| Android / 兼容 APK 的鸿蒙设备 | `轻词提词器-v1.7.2.apk`，包名 `com.liteprompter.tablet`，最低 Android API 23。升级沿用原签名证书。 |
+| Windows 10/11 x64 | `轻词提词器-v1.7.6-Windows-Setup.exe`（683,520 B / 667.5 KiB），依赖 Edge WebView2 Runtime。当前安装包未做 Authenticode 签名。 |
+| Android / 兼容 APK 的鸿蒙设备 | `轻词提词器-v1.7.6.apk`（292,545 B / 285.7 KiB），包名 `com.liteprompter.tablet`，最低 Android API 23。升级沿用原签名证书。 |
 
 ## 从哪里改
 
 | 任务 | 入口 |
 | --- | --- |
-| 页面、编辑与恢复 | `index.html`、`css/styles.css`、`js/app.js`（含文件、剪贴板和麦克风三级授权及撤销、延迟粘贴检查）。`js/storage.js` 管稿库、并发写入、草稿恢复与 JSON 备份。 |
+| 代码审查 | [v1.7.5 代码复审报告](./代码复审报告-v1.7.5-2026-12-16.md) 记录本轮 12 项待修问题与复审结论（已于 `v1.7.6` 全量闭环），前序见 [v1.7.4 代码复审报告](./代码复审报告-v1.7.4-2026-12-16.md)。 |
+| 页面、编辑与恢复 | `index.html`、`css/styles.css`、`js/app.js`（含文件、剪贴板和麦克风三级授权及撤销、延迟粘贴检查）。`js/storage.js` 管稿库、版本复核、索引重建、并发写入、草稿恢复与 JSON 备份。 |
 | 文稿与播放 | `js/parser.js` 共用一套分词逻辑渲染标记和统计时长。`js/docx.js` 本地解析 Word，`js/prompter.js` 管滚动、镜像、播放控制、Web Audio 采音、摩擦声过滤和跨端 VoiceGate 三帧起音确认。 |
 | 离线与预览 | `sw.js`、`manifest.webmanifest`、`assets/`。本地服务实现在 `启动本地服务.ps1`。 |
+| 构建 | `build-common.ps1` 管独立暂存目录、输出互斥和原子替换。Android 默认核验发布密钥，个人测试使用 `-DevelopmentKey`。 |
 | Windows | `windows/src/LitePrompterApp.cs` 管窗口、WebView2 麦克风授权与原生桥接，同目录的 `Setup.cs`、`Uninstall.cs`、`InstallFiles.cs` 管安装、升级和卸载。`windows/build_pc.ps1` 构建程序及多尺寸透明圆角 `LitePrompter.ico`，安装器将其用于快捷方式。 |
 | Android | `android/src/com/liteprompter/tablet/MainActivity.java` 管本地资源、麦克风运行时授权、文件选取、导出和生命周期存盘。同目录 `VoiceInput.java` 串行管理 AudioRecord 采音与启动全零回退，`VoiceFeatures.java` 计算音量和周期性并过滤高频摩擦及短周期共振，只向页面传递数值。构建运行 `android/build_apk.ps1`。 |
-| 文档 | 安装、校验和本地构建见 `README.md`，功能介绍见 `产品简介.md`。 |
+| 文档与宣传 | 安装、校验及旧端口稿库恢复见 `README.md`，公开安装包见 GitHub v1.7.2 Release，功能介绍见 `产品简介.md`。`v1.7.2` 新功能 28 秒 4K60 宣传片为 `轻词提词器_v1.7.2宣传片_4K.mp4`，制作脚本、1080p Flow 素材、配乐与验收抽帧见 `宣传制作/v1.7.2宣传片/`；前序 Windows 版 4K60 成片为 `轻词提词器_Windows新版宣传片_4K.mp4`。宣传片制作全流程已沉淀为工作区技能 `.agents/skills/promo-video-production/SKILL.md`（含参考手册与通用成片核验脚本）。 |
 
 ## 改动时要守住的约定
 
 - **离线与隐私**：Web 支持 `file://`，脚本、字体和 Word 解析均使用本地资源。原生桥接仅向受信任的本地页面开放。文件、剪贴板和麦克风分别选择禁止本次、允许本次或始终允许。选择文件前、读取拖放文件前均须检查授权。长期授权仅存本机，可从导入/导出撤销，独立于备份。人声仅控制滚动启停，速度取自手动设置。音频只在本机实时分析，停声约 300 ms 暂停滚动并保持监听，手动暂停、退出或滚到底时释放麦克风。Android 清单仅声明 `RECORD_AUDIO`，保持零联网权限及 `allowBackup="false"`。
 - **稿件安全**：按篇存储，写入时加锁并核对 `rev` 和 `writeToken`。兼容 v1 稿库，索引损坏时先备份再重建。恢复草稿沿用原 ID。单篇超过 50 万字符须报错，保存失败时仍可导出编辑中的正文。
 - **资源同步**：增删 Web 资源时，同步 `sw.js` 预缓存、本地服务的 Python 和 PowerShell 两份白名单，以及 Windows、Android 各自的运行时白名单和打包清单。当前共分发 13 个 Web 文件。
-- **发版**：核对 `android/AndroidManifest.xml` 的 `versionCode` / `versionName`（172 / 1.7.2），Windows 构建据此生成版本（1.7.2.0）。`sw.js` 的 `CACHE_VERSION` 与 `js/app.js` 的 `EXPECTED_SW_VERSION` 须一致。重打包后更新发布文档中的体积和校验信息。
+- **发版**：核对 `android/AndroidManifest.xml` 的 `versionCode` / `versionName`（176 / 1.7.6），`windows/app.manifest` 同步为 `1.7.6.0`。`sw.js` 的 `CACHE_VERSION` 与 `js/app.js` 的 `EXPECTED_SW_VERSION` 须一致（`v1.7.6`）。修改网页资产后同步 `sw.js` 的 `CORE_HASHES`，文本资源按 LF 换行计算 SHA-256，PNG 使用原字节。重打包后更新发布文档中的体积和校验信息。
 - **构建环境**：含中文的 `.ps1` 使用 UTF-8 BOM，兼容 Windows PowerShell 5.1。Android 图标在临时构建目录生成。
 
 ## 近期进展
@@ -39,4 +41,102 @@
 
 - **2026-12-10 · GitHub 源码与 README 同步**　同步范围为 v1.5.5 的 Web/PWA、Windows 和 Android 源码、构建脚本及项目文档。README 增加三平台快速开始、v1.5.5 变更、旧地址稿件恢复步骤和 APK 文件 SHA-256。核对了两个本地安装包的体积和 SHA-256、13 个 Web 文件的总字节数及 README 相对链接，JavaScript 通过语法检查。安装包、宣传素材和本地复审报告未纳入本次源码提交。
 
-- **2026-12-12 · v1.7.2**　同步语音跟随、三级授权、Windows 安装与升级改动，以及 Android 原生采音实现。验证 13 项网页资源与 Windows 和 Android 安装包一致。真实麦克风与平板效果待实测。
+- **2026-12-10 · v1.5.6**　Windows 升级与卸载共用运行检查，目标应用运行时提示手动关闭。恢复副本清理增加有限退避。通过构建、重试故障注入、两包 13 项资源比对及 APK 签名验证。Windows 完整升级卸载与 Android 真机验证待补。
+
+- **2026-12-10 · 第 10 版宣传片样片**　截取当前版本编辑台和全屏提词页面，合成 Windows 窗框，用 RTX 4060（Blender Cycles OptiX）渲染并完成三张 1920×1080 样片，覆盖 Windows 亮相、全屏提词与本地稿库。已目检构图和文字，成片动效、剪辑与配音待样片方向确认后制作。产品基线为 v1.5.6。
+
+- **2026-12-10 · 第 10 版宣传片成片**　交付 35.55 秒横版 MP4，沿用 RTX 4060 光追样片底图并加入镜头运动、排印与实录界面，展示 Windows 桌面版、Word 导入、全屏滚动、章节跳转和本地备份。音轨为原创 108 BPM 立体声器乐。通过全片音视频解码、九处抽帧、1920×1080/60 fps（2,133 帧）和音量核验（−15.0 LUFS，真峰值 −1.6 dBFS）。制作步骤见 v10 的录制、配乐和母带脚本。
+
+- **2026-12-10 · 宣传片开场与节奏改版样片**　对照《反重力第九版》和第 10 版的开场节奏，交付 A 光学开场、B 字卡开场和 C 功能快剪，分别为 6.37、6.37、8.18 秒。A 用 RTX 4060 的 Cycles OptiX 渲染 51 帧镜片动画，B 合成立体界面与明暗转场，C 使用实际界面展示导入、滚动和章节跳转。三段以 132 BPM 原创器乐剪辑，已全段解码、抽帧目检和核对 1080p60、48 kHz 立体声，成片重剪待样片方向确认。
+
+- **2026-12-11 · A 开场与 C 功能段复修**　采用 A，B 退出后续剪辑。A 改为镜头内机械时钟，秒针加速后以柔边光圈切入 Windows 画面，RTX 4060 Cycles OptiX 渲染 133 帧。C 保持界面框位置，使用柔焦叠化和目录滑入滑出，取消独立转场音效，保留连续原创器乐。交付 5.45 秒和 8.18 秒两段 1080p60 样片。已全段解码、抽帧和核对音量。整片重剪待样片确认。
+
+- **2026-12-11 · 交接约定确认**　核对了 `AGENTS.md` 与本文的协作约定。每次开始新对话或新任务时先阅读本文，任务完成后在回复前同步受影响的基线和文件地图，并追加进展日志。产品基线仍为 v1.5.6。
+
+- **2026-12-11 · Windows 宣传片新样片**　参考 `E:/AI视频典例/` 的 `orbit1.mp4` 和 `orbit2.mp4` 的明暗切换与功能演示节奏，用本机 RTX 4060 的 Blender 4.5.17 Cycles OptiX 渲染镜头开场、Windows 版亮相、全屏提词、本地稿件流程四张 1920×1080 PNG，并交付总览。画面使用当前版本的实际界面截图，Windows 标题栏为合成。已通过临时配置实测 Word 高亮导入、导入/备份弹窗和全屏提词截图，核对 Windows 安装包为 458,240 字节，四张 PNG 已解码并目检。产品基线为 v1.5.6，动效、配音和整片剪辑待样片确认。
+
+- **2026-12-11 · Windows 宣传片新成片**　按确认的样片制成 32 秒横版 MP4，以光圈开场串联 Windows 桌面版、Word 本地导入、全屏滚动、章节快跳和稿库备份。开场 120 帧由 RTX 4060 的 Blender 4.5.17 Cycles OptiX 渲染。成片使用当前版本功能实录，Windows 窗框为合成。文案和演示稿去除句号，音轨仅有原创 120 BPM 立体声器乐。已全片解码 1,920 帧、核对 1080p60 / BT.709 与 AAC 48 kHz 立体声、目检 12 处抽帧并核验响度（−15.4 LUFS，真峰值 −2.3 dBTP）。已清理临时帧序列，保留配乐、制作脚本和验收抽帧。产品基线为 v1.5.6。
+
+- **2026-12-12 · Windows 新版宣传片（Google Flow + Blender 3D + 实机 UI）**　交付 28.0 秒横版成片 `轻词提词器_Windows新版宣传片.mp4`（17,651,526 字节）。结合 Google Flow（Veo 3.1 - Lite 720p 无声生成“低头翻稿痛点”与“抬眼直视镜头一条过”两段实拍感创作者镜头，消耗 40 点数，余 962 点）、本机 Blender 4.5.17 LTS（RTX 4060 Cycles OptiX 渲染 135 帧 Windows 桌面推轨镜头与 105 帧 45° 实体分光镜反射动画，实测验证水平镜像文字经光学反射正向立显）以及实机录制界面（Word `.docx` 离线导入、高对比纯黑防反光全屏匀速滚动、章节快跳、纯本地隐私与无边框全屏/防息屏/剪贴板/失焦存盘等 Windows 原生特性）。配乐为原创 120 BPM 立体声器乐。已根据审片意见修订文案语病、去除硬件向 OLED 表述并按 `icon.svg` 超采样重绘圆角外透图标消除收尾黑框，重新采集界面、重渲 240 帧并编码输出；通过 `ffprobe` 核对 1920×1080 / 60 fps（1,680 帧）/ BT.709 与 AAC 立体声，全片 `ebur128` 解码核验响度 −14.2 LUFS、真峰值 −1.5 dBFS，并完成 12 处解码抽帧与 1:1 局部目检。已清理临时渲染帧序列，保留制作脚本、Flow 原始素材、配乐及验收抽帧。产品基线仍为 v1.5.6。
+
+- **2026-12-12 · Windows 新版宣传片 4K60 版**　在 1080p60 版基础上制作并交付 28.0 秒原生 4K60 版 `轻词提词器_Windows新版宣传片_4K.mp4`（72,681,320 字节）。Google Flow 两段选中镜头零点数升级导出为 1080p（`1920×1080 @ 24 fps`，4K 云端重塑受当前 PRO 方案限制未启用，账号仍余 962 点）；本机 Edge CDP 以 2× HiDPI 采集 `3200×1884` 桌面工作台与原生 `3840×2160` 全屏提词滚动序列；本机 Blender 4.5.17 LTS（RTX 4060 Cycles OptiX）以原生 `3840×2160` 渲染 135 帧桌面推轨与 105 帧实体分光镜动画；4K 合成脚本全程原生 4K 矢量排版与图标超采样。已通过 `ffprobe` 核对 `3840×2160`、H.264 High L5.2、`60 fps`（1,680 帧）、`yuv420p` / `BT.709`、约 20.8 Mbps 与 AAC 立体声，全流解码及 `ebur128` 实测响度 −14.2 LUFS、真峰值 −1.5 dBFS，并完成 12 处 4K 解码抽帧与 1:1 局部目检。已清理 4K 临时渲染帧序列，保留制作脚本、1080p Flow 素材与 4K 验收抽帧。产品基线仍为 v1.5.6。
+
+- **2026-12-12 · 工作区冗余文件审阅与清理**　全量审阅软件源码、发布包与 `宣传制作/`，删除 2 份已闭环历史复审报告（`工作区只读复审报告-v1.5.4.md`、`工作区只读复审报告-v1.5.5.md`）、3 处 Python 字节码缓存目录（`宣传制作/v10/**/__pycache__/`，共 9 个 `.pyc`）、9 个一次性渲染状态标记/编码日志/版本探针（`render.done`、`done.txt`、`btest.txt`、`encode.log`、`encode_4k.log`）以及仅含 `optics.done` 的空壳目录 `宣传制作/Windows宣传样片/work/film-optics/`，合计清理 21 个文件（约 167.45 KB）。已核对 Web 13 项资源、Android/Windows 源码与构建脚本、`v1.5.6` 双端安装包及全部宣发成片/文案/工程素材（含 `tracking.json`）均完整保留，零空目录残留。产品基线仍为 v1.5.6，当前 `v1.5.6` 源码改动仍待提交 Git。
+
+- **2026-12-12 · 视频制作过程冗余文件深度清理**　清理 `宣传制作/Windows新版宣传片/work/` 下的 22 个过程冗余文件（共 `11,703,323` 字节 / 约 `11.16 MB`）：被 1080p 升级版取代的 2 份 720p Flow 原片（`clip1_pain.mp4`、`clip2_payoff.mp4`）及其接触表、8 张未加 Windows 标题栏的中间截图（`raw_*.png`）、3 张未被脚本引用的界面截图（`win_io_modal_dark.png`、`prompter_settings.png`），以及 7 份中间预览图/1080p 抽帧与局部放大校验图；同步更新 `compose_film.py` 使 1080p 合成回退复用 1080p Flow 素材，并通过 `py_compile` 语法检查。已确认两版成片 MP4、全套制作脚本、配乐 WAV、1080p Flow 原片、4 份 `tracking.json`、所用界面静帧与 `final_4k_decoded_sheet.jpg` 完整保留，且零空目录与临时缓存残留。产品基线仍为 v1.5.6。
+
+- **2026-12-12 · 项目交接流程确认**　已阅读本文，并核对仓库根目录的 `AGENTS.md` 已覆盖后续对话的交接流程。产品基线仍为 v1.5.6，文件地图无需调整。
+
+- **2026-12-12 · v1.6.0**　新增本地语音节奏跟随，按声音起伏调速、静音停滚，不做逐字定位。选择文稿、拖放和恢复备份均在读取内容前确认本次授权。Edge 模拟音频验证静音、发声、暂停、拒绝授权、取消倒计时、生命周期回调、退出后迟到的授权及普通播放，验证文稿和备份取消零读取、拖放允许后单次读取。合成快中慢节奏验证调速。双端构建成功，核对 APK 和 Windows 主程序内 13 项资源、APK 原证书及 v1/v2/v3 签名，更新 README 体积与校验值。Windows 和 Android 真机授权、实麦及噪声环境表现待验证。
+
+- **2026-12-12 · 内嵌资源清单核对**　Windows 与 Android 构建脚本列出的 13 个网页文件一致，已说明各文件用途。产品基线仍为 v1.6.0。
+
+- **2026-12-12 · v1.6.0 工作区只读审查**　完成 Web/PWA、Windows 与 Android 全端只读静态审计并输出 `工作区只读审查报告-v1.6.0.md`（未改动源码与安装包，产品基线仍为 v1.6.0）。已核验 13 项核心 Web 资产（361,892 字节）、`轻词提词器-v1.6.0.apk`（173,761 字节）及 `轻词提词器-v1.6.0-Windows-Setup.exe`（460,288 字节）内嵌 13 项资源逐字节一致且 SHA-256 与 README 完全匹配，3 份 PowerShell 脚本含 UTF-8 BOM 且 0 语法错误，HTML 139 个 ID 0 重复/0 缺失引用，Android/Windows 麦克风权限隔离及单次文件读取前置授权均通过核验。发现 1 项高危（`js/prompter.js` 同步 `global.confirm()` 可导致用户手势过期引发 `AudioContext.resume()` 挂起且麦克风滞留开启，同时强制退出 Web 全屏并在原生端暴露 `https://liteprompter.local`）、2 项中危（Windows `OnFormDeactivate` 窗口失焦静默中断语音跟随影响多窗口并排录制；`VoicePace` 底噪跟踪在连续朗读期间无上限且未隔离说话段，模拟验证连读约 4.7 秒后易误判静音卡顿）及 4 项低危（全屏 Toast CSS 兄弟选择器失效遮挡底部 Dock、`InstallFiles.RequireAppClosed` 中 `process.HasExited` 缺权限异常捕获、若干死分支与防御细节、根目录残留 `v1.5.6` 旧安装包及 `产品简介.md` 局部章节未同步 Windows 安装包说明），待后续开发对话修复并重打包。
+
+- **2026-12-12 · v1.6.1**　文件、剪贴板、麦克风接入三级应用内授权，文件选择前询问，长期许可可独立撤销。根据两份 v1.6.0 报告修正启动挂起、持续有声误停、失焦停滚、拒绝中断普通播放、全屏提示位置及安装进程查询异常处理，补充 Windows 安装说明。Edge 用模拟接口验证三类权限、拖放与粘贴、刷新保留及撤销、全屏拒绝、15 秒超时释放、迟到音轨回收、失焦与最小化回调。合成频谱验证连续 12 秒有声及快中慢节奏。双端构建通过，13 项内嵌资源与源码一致，APK 沿用原证书且 v1/v2/v3 签名验证通过。旧安装包保留。Windows 多窗口实机、Android 与 iPad 系统授权及真实麦克风表现仍待验证。
+
+- **2026-12-12 · v1.6.1 工作区只读审查**　完成 Web/PWA、Windows 与 Android 全端只读静态审计并输出 `工作区只读审查报告-v1.6.1.md`（未改动源码与安装包，产品基线仍为 v1.6.1）。核验上轮 R10 高危项（自定义 `#accessModal` 与 15 秒超时）、Windows 失焦区分最小化、全屏 Toast 选择器、`HasExited` 异常捕获及 `产品简介.md` Windows 安装说明均已修复；核对 13 项核心 Web 资产（369,102 字节）、`轻词提词器-v1.6.1.apk`（177,857 字节）及 `轻词提词器-v1.6.1-Windows-Setup.exe`（462,848 字节）内嵌 13 项资源逐字节一致且 SHA-256 与 README 匹配，3 份 `.ps1` 脚本含 UTF-8 BOM 且 0 语法错误，HTML 147 个 ID 0 重复/0 缺失引用。新发现 0 高危、2 中危（`VoicePace` 静音门控导致稳态环境底噪高于 `-53 dB` 时底噪估计自锁、无人说话持续滚屏，已由 Python 模拟在 `-52/-50/-46 dB` 复现；`file://`/HTTP/受限环境下点击「粘贴」选「允许本次」后再按 `Ctrl+V` 会触发二次重复授权，且浏览器权限弹窗短暂失焦会导致 `handleManualPaste` 静默吞粘贴）及 2 低危（全屏态 `#accessModal` 背后兄弟节点缺 `inert` 无障碍隔离；事件委托与旧平台字面量/旧包卫生提示），待后续按需修复并重打包。
+
+- **2026-12-12 · v1.6.2**　Android 改用原生采音，支持多音源与采样率回退，完善设备、权限和无信号提示。三端按人声周期性和音节起伏调速。修正受限粘贴重复询问、选区变化覆盖、权限显示同步和弹窗背景隔离。Windows 桌面快捷方式已指向透明 ICO，已核对目标、图标哈希及 7 档透明边角。本机中文合成朗读经 Java 特征提取和 JS 调速，慢中快三档平均倍率约 0.65、0.85、1.17，12 秒 −52 至 −42 dB 多档稳态输入未滚动。Edge 验证模拟原生回调、浏览器音轨、授权、超时、失焦及延迟粘贴。双端构建、13 文件比对、APK 原证书及 v1/v2/v3 签名通过。平板实机启动、现场噪声和 Windows 安装升级仍待实测。
+
+- **2026-12-12 · v1.6.2 工作区只读审查**　完成 Web/PWA、Windows 与 Android 全端只读静态审计并输出 `工作区只读审查报告-v1.6.2.md`（未改动源码与安装包，产品基线仍为 v1.6.2）。核验上轮 R11 全部 2 项中危与 2 项低危均已闭环（Python 模拟确认新版 `VoicePace` 在 `-50/-46/-42/-37 dB` 稳态非周期与强周期噪声下均为 `0/600` 帧滚动，慢/中/快连续朗读 0 误停；受限粘贴二次弹窗、选区变化保护、全屏弹窗兄弟节点 `inert` 隔离及跨标签页权限显示同步均已落地）。核对 13 项核心 Web 资产（373,411 字节）、`轻词提词器-v1.6.2.apk`（177,857 字节，含 `VoiceInput`/`VoiceFeatures` DEX 符号）及 `轻词提词器-v1.6.2-Windows-Setup.exe`（498,176 字节，版本 `1.6.2.0`，含 `LitePrompter.ico` 6 项载荷）内嵌 13 项资源逐字节一致且 SHA-256 与 README 匹配，3 份 `.ps1` 含 UTF-8 BOM 且 0 语法错误，HTML 147 个 ID 0 重复/0 缺失引用。新发现 0 高危、2 中危（均在 Android 新增采音链路：`VoiceInput` 在 `VOICE_RECOGNITION` 全零静音回退时未跳出内层采样率循环，空耗 6.14 秒并提前触发 5 秒无信号误告警；`MainActivity` 快速启停语音跟随未串行化新旧 `VoiceInput` 线程，存在并发争抢硬件 `AudioRecord` 竞态）及 2 低危（`stopVoiceInput` 补齐 `isCallerTrusted()` 与 `onVoiceFrame` 判空；根目录累计 4 版 8 个历史/当前安装包卫生提示），Web/PWA 与 Windows 端本轮无新增中高危缺陷。
+
+- **2026-12-12 · v1.6.3**　根据两份 v1.6.2 报告优化轻声持续发声、Android 采音串行释放和全零回退、原生桥接检查与迟到粘贴处理。模拟 AudioRecord 验证语音识别音源全零后切换默认麦克风、16 kHz 全零后转 48 kHz、全部失败后提示、12 次排队采音峰值占用 1 个实例。合成 150 Hz 弱声起音后持续至 12 秒仍滚动，启动即有的固定周期信号保持静止，中文合成朗读快慢顺序正确。Edge 模拟延迟返回未替换导入弹窗，授权和语音回归通过。双端构建、13 项资源逐字节核对及 APK 原证书 v1/v2/v3 验签通过。保留旧安装包供回退。平板实机采音、现场噪声和安装升级仍待验证。
+
+- **2026-12-12 · v1.7.0**　复现 Windows 访问 Android 专用方法抛出 0x80020006，重做按平台分发。语音跟随默认按稿定位，保留节奏模式。Windows 隔离 WebView2 测试副本通过合成普通话 WAV 验证授权按钮、系统听写、四句回传、滚动和末尾自动停止。Edge 模拟验证错字、跨段跳读、提示排除、垂直镜像、手动定位以及原有节奏和权限流程。双端构建、13 项资源比对及原证书 APK v1/v2/v3 验签通过。经授权正常关闭 v1.6.3，使用安装器原位升级至 v1.7.0 并重新打开，核对安装登记、6 个文件哈希和主窗口响应。真实麦克风、Android 真机及浏览器本机语音服务仍待验证。
+
+- **2026-12-12 · v1.7.0 工作区只读审查**　完成 Web/PWA、Windows 与 Android 全端只读静态审计并输出 `工作区只读审查报告-v1.7.0.md`（未改动源码与安装包，产品基线仍为 v1.7.0）。核验上轮 R12 全部 2 项中危与 1 项低危（`VoiceInput` `CAPTURE_QUEUE` 单线程串行化、启动 32 帧全零后立即 `break` 切 `MIC`、`stopVoiceInput` 来源校验与 `onVoiceFrame` 判空）均已闭环；核对 13 项核心 Web 资产（386,823 字节）、`轻词提词器-v1.7.0.apk`（186,049 字节，含 `ScriptSpeech`/`VoiceInput`/`VoiceFeatures` DEX 符号）及 `轻词提词器-v1.7.0-Windows-Setup.exe`（504,320 字节，版本 `1.7.0.0`，含 `OfflineSpeech` 与 6 项载荷）内嵌 13 项资源逐字节一致且 SHA-256 与 README 匹配，3 份 `.ps1` 含 UTF-8 BOM 且 0 语法错误，HTML 149 个 ID 0 重复/0 缺失引用，三端离线隐私边界与 `locateSpeech` 边界测试均通过。新发现 0 高危、3 中危（Windows `OfflineSpeech.cs` SAPI 事件回调缺空值与异常兜底且 `ManualResetEventSlim` 未释放，后台线程异常可致进程终止；Android `ScriptSpeech.java` 句间 100 ms 重启未容忍瞬态 `ERROR_RECOGNIZER_BUSY` 易中断跟随；`js/prompter.js` `voiceMode` 未持久化也不随「恢复默认参数」重置，无离线语音组件用户每次启动须重复切换）及 2 低危（`ScriptFollower` 未排除空稿件占位提示语；根目录累计 6 版 12 个安装包卫生提示），待后续按需修复并重打包。
+
+- **2026-12-12 · v1.7.1**　按两份 v1.7.0 报告复核。移除 Windows SAPI、Android 识别服务、Web 听写、按稿定位、模式切换和音节调速。空稿拦截采音。重复句、短句及手动定位不再参与匹配，按页面末尾结束。三档合成中文语速逐帧验证定速，稳态噪声和静音测试通过。Edge 模拟验证权限、超时、停声、90% 跳转及到底释放，Java 模拟验证采音回退与串行切换。Windows 安装包 498,176 字节，APK 181,953 字节，双端 13 项 Web 资源共 373,877 字节逐一一致，APK 原证书 v1/v2/v3 验签通过。清理 12 个旧安装包、6 份 v1.6.x 报告和一份 Python 缓存，保留两份 v1.7.0 报告及宣传素材。本次只打包，未操作本机安装或窗口，真实麦克风及平板实机待验。
+
+- **2026-12-12 · Windows 签名状态核对**　使用 PowerShell 核实 v1.7.1 Windows 安装包签名状态为 `NotSigned`，SHA-256 与 README 一致。答复未签名对发布者校验、SmartScreen 提示及受管设备安装的影响。产品基线保持 v1.7.1。
+
+- **2026-12-12 · Windows 代码签名证书核查**　只读检查登录用户及本机个人证书库，均未发现代码签名证书。核对构建脚本从当前用户个人库按指纹选取带私钥的代码签名证书，并可添加签名时间戳。Android APK 签名独立。产品基线保持 v1.7.1。
+
+- **2026-12-12 · v1.7.2**　针对搓手误滚，Web/Windows 和 Android 增加高频及短周期共振过滤，起音连续三帧确认，朗读期间放宽周期性条件。Web 以 16、44.1、48 kHz 输入四种起伏窄频合成噪声，旧版 12 组均触发，新版 0 组触发。Java 16 kHz 四组噪声未触发，三档合成中文朗读与 Web 活动帧数一致。Edge 模拟麦克风验证高频抑制、人声启停、授权与到达末尾释放。双端构建通过，13 项资源共 374,708 字节逐项一致。接近人声的低频共振仍可误触发，极轻声可能断续，真实搓手声及平板麦克风待实测。仅打包。
+
+- **2026-12-12 · 临时文件清理**　删除 Windows 与 Android 构建暂存、旧 Android 空暂存及合成语音测试目录，共 4 个目录、156 个文件，约 47.3 MiB。逐项确认目录已移除，并确认 v1.7.2 Windows 安装包与 APK 仍在。保留工具链、签名材料及宣传制作文件，产品基线保持 v1.7.2。
+
+- **2026-12-12 · GitHub v1.7.2 同步**　远端 `main` 从 v1.5.5 更新至 v1.7.2，补齐 Android `VoiceInput.java` 和 `VoiceFeatures.java`，同步 Web、Windows、Android 源码和公开基线文档。发布提交 `0b5eb97`，README 下载直链提交 `33af023`。GitHub Release 上传 Windows EXE 与 Android APK，远端 SHA-256 与本地一致，公开直链均返回 HTTP 200。双端 13 项网页资源与本地源码一致。内部工作日志、只读审查报告和宣传素材保留在本地。
+
+- **2026-12-13 · v1.7.2 新功能 4K60 宣传片（终版）**　根据审片反馈重制并交付 28.0 秒原生 4K60 成片 `轻词提词器_v1.7.2宣传片_4K.mp4`（`67,152,854` 字节）。（1）在 Google Flow 新建 `v1.7.2 fresh cast` 项目，使用 `Omni 1.2 Flash`（`720p · 8 秒 · x4`，无声、无水印）全新生成两段区别于前作的男性创作者实拍镜头（书架居家台手持手机与麦接收器伸手暂停痛点、柔光播客室面对电容麦自然手势直视表达），精选候选并零点数升级导出 `1080p`（共消耗 192 点，余 **820 点**）；（2）升级 `compose_score_v172.py` 为多轨工作室级立体声编曲（Rhodes 电钢琴、立体声合唱铺底、指弹/超低音贝斯、完整鼓组与反镲推升、ping-pong 延迟与多抽头立体声混响及侧链避让，保留 `9.3s–10.6s` 与语音停顿同步的呼吸留白）；（3）重制权限安全一幕：Blender 4.5.17 LTS（RTX 4060 Cycles OptiX）以原生 `3840×2160` 渲染纯净单显示器桌面舞台（120 帧）与麦克风声波推轨（120 帧），背景屏幕经 `PerspectiveScreen` 纯 sRGB 透视贴合，前景以 `4×` 视网膜采样（`1600×868` 与 `2160×2316`）纯 sRGB 圆角浮卡加双层柔影依次呈现「允许读取本地文件吗？」点击「允许本次」与完整无遮挡的「权限管理」面板。已通过 `ffprobe` 核对 `3840×2160`、H.264 High L5.2、`60 fps`（1,680 帧）、`yuv420p` / `BT.709`、约 19.2 Mbps 与 AAC 立体声，全流解码及 `ebur128` 实测响度 −14.3 LUFS、真峰值 −1.1 dBFS，并完成 12 处解码抽帧与 1:1 权限弹窗裁切目检。已清理全部临时渲染帧、接触表、旧版 Flow 复用件与中间图，保留制作脚本、1080p 新生成 Flow 素材、配乐与验收抽帧。产品基线仍为 v1.7.2。
+
+- **2026-12-13 · v1.7.2 宣传文案撰写**　依据 `v1.7.2` 核实基线与三端实测参数撰写适配视频发布与社交分享的简短宣传词（涵盖语音跟随、三级权限管理、Word 离线解析、四态镜像及三端极轻体积）。未改动源码或安装包，产品基线保持 v1.7.2。
+
+- **2026-12-13 · 宣传片制作流程沉淀为工作区 Skill**　按 Antigravity 自定义规范在 `.agents/skills/promo-video-production/` 创建工作区技能：主流程文档 `SKILL.md` 固化 7 阶段制作与避坑清单（Google Flow 实拍 + Edge CDP 2×/4× HiDPI 界面采集 + Blender Cycles OptiX 3D 推轨与纯 sRGB 贴合 + 工作室多轨立体声配乐 + 4K60 BT.709 编码 + 抽帧目检与冗余清理），配套三份渐进式参考手册（`references/google-flow-playbook.md`、`references/blender-cycles-guide.md`、`references/audio-and-encoding-spec.md`）与通用一键验收脚本 `scripts/verify_promo_mp4.py`。已以 `轻词提词器_v1.7.2宣传片_4K.mp4` 实测脚本通过（输出完整规格 JSON、`-14.3 LUFS` / `-1.1 dBFS` 响度及 12 帧解码校验表）并清理 `__pycache__`。产品基线保持 v1.7.2。
+
+- **2026-12-13 · 协作约定重申**　已阅读 `PROJECT_CONTEXT.md` 并确认工作区 `AGENTS.md` 规则一致：后续每次对话或任务开始前先读 `PROJECT_CONTEXT.md`，完成后同步受影响的基线、文件地图并追加进展日志。产品基线保持 v1.7.2。
+
+- **2026-12-13 · 全端 UI 视觉重塑（Quiet Luxury 曜石银黑 × 光学青微光）**　在不改动主体功能布局与 13 项纯本地 Web 文件架构的前提下，参照 `D:\LZSY\参考色卡`（Quiet Luxury `Silver Noir` / `Obsidian Pine` / `Cashmere Sand` 与 Flexoki 对比度规范）及 Linear / Raycast / Lucide 设计体系完成两轮迭代定稿：（1）**空间与材质重构**（[css/styles.css](css/styles.css)）：取消顶栏与侧边栏间死板十字分割线，外壳沉入深邃曜石底（暗色 `#0A0B0D` / 浅色暖石 `#ECEAE4`），右侧编辑区升级为抬升圆角 14px 影棚稿纸画布（暗色 `#111215` 叠加顶部漫反射环境光与 1px 镜面发丝高光边，浅色 `#FAF9F5` 高克重棉纸）；标题、无框工具条、正文区与底部精密控制栏严格对齐 `820px` 居中黄金阅读列宽，彻底清除顶栏与编辑工具栏多余方框噪音。（2）**雕塑级主次焦点与精密控件**（[css/styles.css](css/styles.css)、[js/app.js](js/app.js)、[js/prompter.js](js/prompter.js)）：「开始提词」与全屏主播放键升级为亮象牙银白（暗色）/ 漆黑曜石（浅色）雕塑按钮，左侧「新建稿件」为 1px 发丝高光曜石玻璃按钮；为全站全部 `range` 滑块（快捷栏、参数抽屉、提词进度条）注入 `--range-pct` 实时光学青高亮填充轨道；定制参数抽屉圆角 Toggle 拨动开关、3 列权限管理布局、极细滚动条、立体 `<kbd>` 键帽、状态微光圆点及减弱动效适配；保留 OLED 纯黑防反光底并同步升级电影监视器级镜面磨砂玻璃 HUD、语音跟随脉冲态及「墨灰 / 暖纸」提词方案。（3）**全端图标与系统底色同步**：[index.html](index.html) 与 [js/app.js](js/app.js) 替换全部混用 Emoji/字符为统一线框内联 SVG；[assets/icon.svg](assets/icon.svg) 重塑为 Silver Noir 曜石镜面 + 光学青三角 + 象牙白光条并超采样更新 `icon-{512,192,180}.png`（验证外轮廓 `<rect>` 兼容 `windows/build_pc.ps1` 透明圆角 `.ico` 生成）；同步 [manifest.webmanifest](manifest.webmanifest)、[windows/src/LitePrompterApp.cs](windows/src/LitePrompterApp.cs) 与 [android/src/com/liteprompter/tablet/MainActivity.java](android/src/com/liteprompter/tablet/MainActivity.java) 启动底色与系统栏色。已通过 Edge CDP 实机截图目检暗色/浅色工作台、导入导出与快捷键弹窗、全屏 OLED + 抽屉、暖纸提词及 iPad 竖屏响应，核验 0 运行时 JS 异常、HTML 147 个 ID 0 重复、`manifest.webmanifest` JSON 有效及 13 项核心 Web 文件齐全（共 483,522 字节）。本次仅完成源码与资产更新，尚未重打包 Windows 安装包与 Android APK，产品基线暂保持 v1.7.2。
+
+- **2026-12-13 · v1.7.3 打包交付**　将本轮 Quiet Luxury 曜石银黑 UI 视觉重塑与图标/系统底色升级打包为 `v1.7.3`（`versionCode=173`、`versionName=1.7.3`，同步 `sw.js` `CACHE_VERSION` 与 `js/app.js` `EXPECTED_SW_VERSION` 为 `v1.7.3`）。交付 `轻词提词器-v1.7.3-Windows-Setup.exe`（`669,696` 字节 / `654.0 KiB`，`FileVersion=1.7.3.0`，载荷含 `LitePrompter.ico` 共 6 项，SHA-256 `b068a10f851a41edf255d9366eff14afaa89357d81aef0561b093835f87c649e`，未签名）与 `轻词提词器-v1.7.3.apk`（`280,257` 字节 / `273.7 KiB`，SHA-256 `4bb416a2267c3eb779c9f7fc1a21caa46a2ef4f5274b238830b89a0138b19e22`，沿用原证书 `aaa8a9bfc204208d88b30abb6711fa967e3d110193c02d6d9300ba1caa4b1f49` 且 zipalign 4 字节对齐与 v1/v2/v3 验签通过）。双端内嵌 13 项核心 Web 资产（`483,522` 字节 / `472.2 KiB`）逐字节核对 13/13 完全一致。已同步更新 `README.md`、`产品简介.md` 体积与校验信息，清理临时构建暂存目录，保留既有旧版安装包供回退。产品基线升级为 `v1.7.3`；Windows 实际安装升级、Android 真机安装与 GitHub `v1.7.3` Release 同步仍待后续按需执行。
+
+- **2026-12-13 · v1.7.3 工作区只读审查**　完成 Web/PWA、Windows 与 Android 全端只读静态审计并输出 `工作区只读审查报告-v1.7.3.md`（未改动源码与安装包，产品基线仍为 v1.7.3）。核验上轮 R13 全部 3 项中危与 1 项低危均已随 `v1.7.1` 架构精简与空稿拦截闭环；核对 `VoiceFeatures.java` 与 `BrowserVoice` 高频/短周期过滤数学口径 1:1 一致；核对 13 项核心 Web 资产（483,522 字节）、`轻词提词器-v1.7.3.apk`（280,257 字节，DEX 确认无残留 `ScriptSpeech`）及 `轻词提词器-v1.7.3-Windows-Setup.exe`（669,696 字节，版本 `1.7.3.0`，无残留 `OfflineSpeech`，6 项载荷含 `LitePrompter.ico`）内嵌 13 项资源逐字节一致且 SHA-256 与 README 匹配；核验 HTML 147 个 ID 0 重复/0 缺失引用、CSS 366/366 大括号平衡、静态 SVG 替换无 XSS、`manifest.webmanifest` 与三档 RGBA PNG 图标齐全、3 份 `.ps1` 含 UTF-8 BOM 且 0 语法错误。审查结果 **0 高危、0 中危、3 低危**（`产品简介.md` 第 14 行仍为 `v1.7.2` 旧体积与第 99 行矛盾；`windows/app.manifest` 模板版本仍为 `1.7.2.0`；根目录保留三版 6 个安装包及 `v1.7.3` 待提交 Git / 发布 Release），代码与构建产物本身已达发布质量，补齐两处文档/模板同步后无需重打包即可发布。
+
+- **2026-12-14 · Antigravity 报错排查**　按截图错误 ID 核对本机 `language_server.log`，确认两次同会话请求（含附件和随后未新附文件的请求）均在模型调用前的上下文摘要阶段收到 HTTP 500，自动重试后终止。已给出新会话与换模型的排查步骤。服务端内部原因及故障影响范围待确认。产品基线仍为 v1.7.3。
+
+- **2026-12-16 · v1.7.3 工作区二次只读复核**　全目录时间戳扫描确认自 2026-12-13 `v1.7.3` 打包以来核心源码、文档与双端安装包均无新变更。新增纵深校验全部通过：`index.html` 标签闭合与 ARIA 引用 0 缺失、`css/styles.css` 全部 `var(--...)` 0 未定义、多端 13 项 Web 资产白名单对齐、`.agents/skills/promo-video-production/scripts/verify_promo_mp4.py` 语法通过，且 `v1.7.3` 双端安装包 SHA-256 无漂移。复核结果维持 **0 高危、0 中危、3 低危**（`产品简介.md` 第 14 行旧体积、`windows/app.manifest` 模板版本 `1.7.2.0` 及 `v1.7.3` 待提交 Git / 发布 Release），已追加记录至 `工作区只读审查报告-v1.7.3.md`，产品基线仍为 v1.7.3。
+
+- **2026-12-16 · 项目交接流程确认**　已阅读本文并核对仓库根目录的 `AGENTS.md`。后续在本工作区开始新对话或新任务时先读本文，任务完成后在回复前同步受影响的基线和文件地图，并追加进展日志。本次确认无待办，产品基线保持 v1.7.3。
+
+- **2026-12-16 · 进度文档核对**　核对工作区 Markdown 文件及主要文档章节，确认本文集中记录项目进展，`README.md` 提供面向用户的版本更新摘要，审查与复审报告记录专项发现。产品基线保持 v1.7.3。
+
+- **2026-12-16 · v1.7.3 代码审查**　交付 `代码审查报告-v1.7.3-2026-12-16.md`，共 27 项待处理问题，按修复优先级分为高 8 项、中 12 项、低 7 项。使用 Node.js 内存稿库和模拟事件复现置顶覆盖输入、清空失败回滚、粘贴目标切换、索引重建覆盖新稿等问题。核查 Windows、Android 原生及构建流程，6 个 JS 和 3 个 PowerShell 脚本语法检查通过。浏览器多标签实测、原生安装卸载及真机采音待验证。本轮仅审查，产品基线保持 v1.7.3。
+
+- **2026-12-16 · v1.7.4 本地构建**　依据两份 v1.7.3 审查报告修复编辑期间置顶、清空、粘贴及删除冲突，调整独立草稿版本检查、迁移同 ID 保护、索引修复、备份校验和首次保存。改进长行解析、跨行标记、Word 标题、键盘焦点、拖动续播、窄屏布局和离线整版校验。完善 Windows 安装回滚与卸载提示、Android 原证书核对、并发构建隔离。v1.7.2 宣传片重录使用 LITEPROMPTER_V172_SOURCE 指定快照，合成使用 LITEPROMPTER_SERIF_FONT 指定字体。Node 内存稿库验证回退版本、删除冲突、同 ID 迁移及失败回滚、草稿过期、异常索引与备份筛选。隔离 Edge 验证首次编辑、置顶和清空等待期输入、两页粘贴、异常索引备份、离线重载及 320/360/390/600/768 px 控件边界。双端重复构建成功，APK 原证书验签通过，13 项网页资源合计 493,326 字节逐一一致。未做 Windows 真机安装卸载故障注入、Android 平板实测和宣传片重录。仅生成本地安装包，GitHub 公开版本另行同步。
+
+- **2026-12-16 · v1.7.4 工作区只读审查**　完成 Web/PWA、Windows 与 Android 全端只读静态审计并输出 `工作区只读审查报告-v1.7.4.md`（未改动源码与安装包，产品基线保持 v1.7.4）。核验上轮 R14 遗留的 2 项低危（`产品简介.md` 顶部旧体积与 `windows/app.manifest` 模板版本）均已闭环；核对 13 项核心 Web 资产（`493,326` 字节 / `481.8 KiB`）、`sw.js` `CORE_HASHES` 13/13 摘要 0 差异、`轻词提词器-v1.7.4.apk`（`284,353` 字节，SHA-256 与 README 一致，13/13 资源一致）、`轻词提词器-v1.7.4-Windows-Setup.exe`（`674,816` 字节，SHA-256 与 README 一致，Setup/LitePrompter/Uninstall 均为 `1.7.4.0`，6 项载荷完整，13/13 资源一致）、4 份 `.ps1`（含 `build-common.ps1`）全部具备 UTF-8 BOM 且 0 语法错误、HTML 147 个 ID 0 重复/0 缺失引用/标签闭合、CSS `380/380` 括号平衡/0 未定义变量，以及 `宣传制作/v1.7.2宣传片/` 3 份变动 `.py` 的 `ast.parse` 语法全部通过。新发现 **0 高危、3 中危、3 低危**：中危集中在 `v1.7.4` 新增改动——（1）`js/app.js` `persistDetachedDraftNow` 在独立草稿跨页冲突后保留过期 `id`/`writeToken` 并提前返回，导致后续每次编辑停顿重复泄漏新 `uid` 冲突副本、状态栏卡在“暂存草稿中…”，且原条目在当前页无法通过放弃/删除清除；（2）顶部“粘贴”弹窗与侧边栏“删除”确认框打开前未取消/等待本页挂起的 280ms 防抖保存，单标签页内编辑后立即点击可触发虚假版本冲突拦截；（3）`sw.js` `fetch` 改为纯缓存无网络回退，与前端“联网刷新修复”提示矛盾且缓存被系统回收后在线无法自愈。低危包括 `Uninstall.cs` 自删除安排失败后未关闭窗口导致复点误报、`android/build_apk.ps1` `-DevelopmentKey` 无条件覆盖显式 `-OutApk`、`Setup.cs` 首次安装失败回滚未移除新建空开始菜单目录。待后续按需在补丁版修复并重打包。
+
+- **2026-12-16 · v1.7.4 二次纵深只读复核**　核实自上轮报告输出后源码、脚本、文档与双端安装包均无新修改（产品基线保持 v1.7.4）。扩展逐行审阅 `windows/src/LitePrompterApp.cs`、`InstallFiles.cs`、`android/.../MainActivity.java`、`启动本地服务.ps1`、`js/storage.js` 批量回滚与备份解析、`js/app.js` 跨标签同步与全部 `persistDetachedDraftNow` 调用点，以及 `宣传制作/v1.7.2宣传片/` 3 份改动脚本。原生容器、预览服务与批量回滚均通过核验；新增发现 **1 项中危**（`R16-M04`：跨标签 `localStorage.clear()` 触发 `e.key === null` 后，`handleCrossTabStorage` 调用 `persistDetachedDraftNow` 保护已落盘独立草稿时被 `v1.7.4` 新增的 `script.draftPersisted && !unsavedDraftIds.has(...)` 早退跳过，页面误报“已暂存草稿区”但刷新后草稿永久丢失）与 **1 项低危**（`R16-L04`：`js/storage.js` 导出封装 `removeDetachedDraftLocked` 未透传 `expectedToken`）。已追加至 `工作区只读审查报告-v1.7.4.md`，当前 `v1.7.4` 累计待修复项为 **0 高危、4 中危、4 低危**。
+
+- **2026-12-16 · v1.7.4 代码复审**　交付 `代码复审报告-v1.7.4-2026-12-16.md`。对照 v1.7.3 的 27 项问题并复核同版已有的 8 项，另列 11 项待处理发现（高优先级 5 项、中 5 项、低 1 项）。内存模拟复现迁移失败重试覆盖孤儿稿、备份覆盖 ID 错配的可读正文、旧草稿迁移丢失不同版本、另存和清空期间恢复副本过早删除或被写空。6 个 JS、4 个 PowerShell 脚本通过语法检查，13 个预缓存 URL 摘要通过，双端安装包 SHA-256 与 README 一致。实际多页并发、安装卸载、窄屏及真机采音未重测。仅更新审查和交接文档，产品基线保持 v1.7.4。
+
+- **2026-12-16 · v1.7.5 全量审查闭环交付**　依据 `v1.7.4` 两份审查报告（`工作区只读审查报告-v1.7.4.md` 8 项与 `代码复审报告-v1.7.4-2026-12-16.md` 11 项，合计 19 项：5 高 / 9 中 / 5 低）逐项修复并升级基线至 `v1.7.5`。（1）**存储层**（`js/storage.js`）：迟到 `v1` 迁移与同 ID 孤儿稿冲突时返回 `idRemap` 并自动将未落盘编辑导向新 ID（`H01`）；`saveScriptsBulk` 覆盖内部 ID 错配但正文可读条目时先按独立 ID 抢救原文并支持失败完整回滚（`H02`）；`loadDetachedDrafts` 迁移旧数组仅在内容与关键元数据一致时去重，冲突正文分配新 ID 留存且保留不可规范化项（`H03`）；`removeDetachedDraftLocked` 透传 `expectedToken`（`R16-L04`）。（2）**应用层**（`js/app.js`）：独立草稿冲突即时就地迁移单副本不再重复新建 `uid` 并支持安全放弃/接管移除（`R15-M01`）；「粘贴」弹窗与「删除」确认前先收敛挂起的防抖保存并在取消时恢复（`R15-M02`）；`localStorage.clear()` 恢复前重置落盘标志使受保护草稿真实重写落盘（`R16-M04`）；「另存为新稿件」在互斥锁内冻结最新正文与 `snapSeq` 并避免误删并发新输入（`H04`）；「清空」失败先完整回滚原状态，避免往非空恢复副本写空或生成多余空副本且不再误报清空成功（`H05`/`M04`）；冲突弹窗点取消遇远端已删转入删除恢复流程（`M01`）；启动时同 ID 正式稿与独立草稿按内容去重或拆分共存（`M02`）；`scheduleDetachedDraftSave` 捕获锁超时/异常更新状态与导出入口（`M03`）；`restoreBackupFile` 接收 `rescuedScripts` 并统一以 `refreshActiveSaveStatus()` 反映真实状态（`M04`）；陈旧检查点冲突自动解除旧关联重建恢复键（`M05`）。（3）**离线与构建/安装器**（`sw.js`、`windows/`、`android/`）：`sw.js` 缓存缺失时联网拉取按 `CORE_HASHES` 校验自愈并在遇版本更新时触发 `registration.update()`（`R15-M03`）；`Uninstall.cs` 注册表已清而自删除安排失败时进入终态退出避免复点误报（`R15-L01`）；`Setup.cs` 首次安装失败回滚同步清理本次新建的空开始菜单目录（`R15-L03`）；`windows/build_pc.ps1` 为 WebView2 缓存下载加跨进程互斥锁（`L01`）；`android/build_apk.ps1` 允许 `-DevelopmentKey` 指定非正式发布路径的 `-OutApk` 并拦截误写正式包（`R15-L02`）。（4）**验证与交付**：真实无头 Chrome + CDP 全量通过 10 组回归测试（覆盖 `H01`–`H05`、`M01`–`M05`、`R15-M01`–`M03`、`R16-M04`、`R16-L04` 及 `sw.js` 缓存自愈）；双端重编交付 `轻词提词器-v1.7.5-Windows-Setup.exe`（`679,936` B / `664.0 KiB`，`FileVersion=1.7.5.0`，SHA-256 `1acfd29c7c34e614317b2189afbccc18c92c156003a3835ecc1509e9c6c5fb92`，已隔离静默安装+卸载实测通过，并行 Windows 构建测试通过）与 `轻词提词器-v1.7.5.apk`（`288,449` B / `281.7 KiB`，SHA-256 `ab26bf56e3043d45e19f8fdb9ffb3aef8f73a3c5ce62645dec8b244631445f7e`，原证书 `aaa8a9bf...` v1/v2/v3 验签及 `-DevelopmentKey` 路径防护通过）；13 项核心 Web 资产合计 `512,964` B（`500.9 KiB`），与 `sw.js` `CORE_HASHES`、APK 及 Windows 内嵌资源 13/13 完全一致，4 份 `.ps1` 脚本均具备 UTF-8 BOM 且 0 语法错误；同步更新 `README.md`、`产品简介.md`、`android/AndroidManifest.xml` 与 `windows/app.manifest`。未做实机 Android 平板覆盖安装与真机麦克风语音跟随测试；工作区历史安装包及改动仍待用户确认后提交 Git / 同步 GitHub Release。
+
+- **2026-12-16 · v1.7.6 代码复审 12 项闭环交付**　依据 [代码复审报告-v1.7.5-2026-12-16.md](./代码复审报告-v1.7.5-2026-12-16.md) 修复全部 **12 项问题**（**4 高危 `H01`–`H04` / 8 中危 `M01`–`M08`**）并升级基线至 `v1.7.6`。（1）**存储层**（`js/storage.js`）：登记已提交的延迟 `v1` 迁移映射 `deferredMigrationRemap` 与基线版本 `deferredMigrationOriginals`，并在 `saveScriptItem` / `saveScriptsBulk` 成功与失败返回中统一附带映射与新迁移列表，彻底封堵迁后写失败或恢复备份先触发迁移后重保存覆盖同 ID 孤儿稿的缺口（`H01`）；全部 ID 重映射改用 `Object.create(null)`、`Object.prototype.hasOwnProperty.call` 与 `isSafeId` 严格校验，验证 `constructor`、`toString`、`__proto__` 在碰撞与无碰撞下均保持合法字符串索引（`H04`）；`saveScriptsBulk` 回滚改为三阶段（先删非抢救新键→再核验原键写回结果→仅在对应原键恢复成功后才删抢救键，失败则保留抢救原稿并在 `preservedRescueScripts` / `rollbackFailedItems` 上报）（`H03`）；`repairCorruptedIndexWithScripts` 在写入 `V1_MIGRATED` 前主动迁移仍可读的健康 `v1` 旧库并在同 ID 时保留双份（`M01`）；`loadDetachedDrafts` 为拆分草稿记录源草稿追踪并忽略标题后缀匹配，清理源键失败重复启动不再生出多份副本，且写新键配额失败时以 `draftPersisted:false` / `migrationPending:true` 保留可导出入口（`M02`/`M03`）；`saveScriptsBulk(..., { skipExistingIds: true })` 遇磁盘健康但未入索引的同 ID 孤儿稿时保留本地正文并安全纳入索引记录 `recoveredOrphanIds`（`M08`）。（2）**应用层**（`js/app.js`）：`applyDeferredMigrationResult` 取消 `res.ok` 门槛并同步已迁移稿件版本与 `unpersistedIds`，`persistScript` 失败检查改用重映射后 `script.id`（`H01`/`H04`）；`flushAllDirtyScriptsLocked` 与 `flushAllDirtyScriptsSync` 改为快照稿件对象引用并在重映射后实时跟踪最新 `sc.id`，`flushForNativeLifecycle` 仅在全部实际待保存项均落盘后返回 `true`（`H02`）；`restoreBackupFile` 应用 `applyDeferredMigrationResult`、显示保留抢救原稿列表与指名回滚告警、准确汇报本地未索引孤儿并入数（`H01`/`H03`/`M08`）；`init()` 对独立草稿先分离非碰撞项再校验已有 `recoveredFromId` / 内容签名，防止清理失败重启翻倍，同时将迁移待重试草稿显式标为可导出并提示待重试（`M02`/`M03`）；删除确认遇编辑变更、索引锁定、版本冲突或删除键失败中止时恢复自动保存定时器、检查点与状态栏（`M04`）；独立草稿清空遇跨页冲突由 `persistDetachedDraftNow` 返回 `conflictMigrated`，编辑器重绑新副本同步清空输入区与字数统计（`M05`）；`flushPendingSave` 透传独立草稿真实落盘结果，替换/追加写入失败保留弹窗提示并明确仅存在内存（`M06`）。（3）**离线缓存与版本号**（`sw.js`、`android/AndroidManifest.xml`、`windows/app.manifest`）：`sw.js` `recoverMissingAsset` 遇摘要不匹配仅触发 `self.registration.update()` 并返回 `Response.error()`，禁止向运行中旧页返回跨版本脚本或导航 HTML（`M07`）；同步全端版本号为 `1.7.6`（`versionCode=176` / `1.7.6.0` / `v1.7.6`）并重算 13 项 `CORE_HASHES`。（4）**验证与交付**：无头 Chrome + CDP 真实页面实测全部通过 `v1.7.6` 新增 16 组用例（Suite A 7 组 + Suite B 9 组，涵盖 `H01`–`H04`、`M01`–`M08` 全部复现与验收点）及 `v1.7.5` 原 10 组回归测试；重编交付 `轻词提词器-v1.7.6-Windows-Setup.exe`（`683,520` B / `667.5 KiB`，SHA-256 `00a2e05202b8e1c4318ecac9613ae9f6276007c4289fe6112909fc58725221a2`，已通过独立临时目录 `/S /DIR=` 静默安装与 `Uninstall.exe /S` 卸载清理实测）与 `轻词提词器-v1.7.6.apk`（`292,545` B / `285.7 KiB`，SHA-256 `60e5c17173184192d159132c2b35a383531a56146971211390f17b8be3126021`，原证书 `aaa8a9bf...` v1/v2/v3 验签通过）；13 项 Web 资产合计 `530,011` B（`517.6 KiB`），与 `sw.js` `CORE_HASHES`、APK 与 Windows 主程序内嵌资源 13/13 逐字节一致；4 份 `.ps1` 脚本具备 UTF-8 BOM 且 PowerShell AST 0 报错；同步更新 `README.md`、`产品简介.md` 与本文件。未重测 Android 平板真机升级安装、真实跨标签并发窗口与真机麦克风语音跟随。
+
+- **2026-12-16 · v1.7.5 代码复审**　交付 `代码复审报告-v1.7.5-2026-12-16.md`，记录 12 项待处理问题（高优先级 4 项、中 8 项）。隔离模拟复现延迟迁移后覆盖孤儿稿、退出刷盘漏存、恢复失败回滚删除抢救稿及合法旧稿 ID 破坏索引。复跑上轮主要用例，含同版离线自愈。6 个 JS 和 4 个 PowerShell 脚本通过语法检查，13 个预缓存 URL 摘要通过，两端包校验值及内嵌网页资源与当前基线一致。本轮仅更新审查和交接文档，产品基线为 v1.7.5。真实多标签故障、原生安装升级及真机采音待实测。
+
+- **2026-12-16 · GitHub 源码同步（v1.7.6）**　将 `v1.7.6` 的 Web/PWA、Windows、Android 源码、共用构建脚本 `build-common.ps1` 及更新后的 `README.md`、`产品简介.md`、`PROJECT_CONTEXT.md` 同步提交并推送至 GitHub `origin/main`。4 份 PowerShell 脚本通过语法检查，本地安装包、审查报告、`.agents/` 与宣传视频素材保留在本地。产品基线保持 v1.7.6。
+
+按 `AGENTS.md` 约定，任务开始时先读本文，结束时更新受影响的基线、文件地图，并追加交付结果、验证范围和遗留事项。

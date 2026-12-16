@@ -189,7 +189,7 @@ namespace LitePrompterDesktop
             Height = 820;
             MinimumSize = new Size(920, 600);
             StartPosition = FormStartPosition.CenterScreen;
-            BackColor = Color.FromArgb(9, 11, 14);
+            BackColor = Color.FromArgb(10, 11, 13);
             try
             {
                 Icon appIcon = Icon.ExtractAssociatedIcon(Application.ExecutablePath);
@@ -202,7 +202,7 @@ namespace LitePrompterDesktop
             _bridge = new LitePrompterNativeBridge(this);
             _webView = new WebView2();
             _webView.Dock = DockStyle.Fill;
-            _webView.DefaultBackgroundColor = Color.FromArgb(9, 11, 14);
+            _webView.DefaultBackgroundColor = Color.FromArgb(10, 11, 13);
             Controls.Add(_webView);
 
             Shown += OnFormShown;
@@ -627,7 +627,7 @@ namespace LitePrompterDesktop
                 return;
             }
             _isLightTheme = isLight;
-            Color bg = isLight ? Color.White : Color.FromArgb(9, 11, 14);
+            Color bg = isLight ? Color.FromArgb(236, 234, 228) : Color.FromArgb(10, 11, 13);
             BackColor = bg;
             if (_webView != null) _webView.DefaultBackgroundColor = bg;
             ApplyDwmTitleBarTheme(isLight);

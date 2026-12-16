@@ -142,7 +142,6 @@
         startY: 0,
         startScrollY: 0,
         moved: false,
-        wasPlaying: false
       };
 
       this._cacheDom();
@@ -280,7 +279,6 @@
         this.showHud(false);
       });
       this.progressSlider.addEventListener('change', () => {
-        this.progressSlider.blur();
         if (this.isPlaying) this.scheduleHudHide();
       });
 
@@ -316,9 +314,6 @@
           patch[key] = Number(inputEl.value);
           this.updateSettings(patch);
           this.applySettings(recalc);
-        });
-        inputEl.addEventListener('change', () => {
-          inputEl.blur();
         });
       };
 
@@ -448,12 +443,10 @@
       this.chkShowGuide.addEventListener('change', () => {
         this.updateSettings({ showGuide: this.chkShowGuide.checked });
         this.applySettings(false);
-        this.chkShowGuide.blur();
       });
       this.chkFocusMask.addEventListener('change', () => {
         this.updateSettings({ focusMask: this.chkFocusMask.checked });
         this.applySettings(false);
-        this.chkFocusMask.blur();
       });
 
       this.btnResetSettings.addEventListener('click', (e) => {
@@ -629,16 +622,29 @@
       this.btnHudMirror.setAttribute('aria-pressed', String(isHMirror));
 
       // 同步抽屉控件
+      const syncFill = (el) => {
+        if (!el) return;
+        const min = Number(el.min) || 0;
+        const max = Number(el.max) || 100;
+        const val = Number(el.value);
+        const pct = max > min ? Math.max(0, Math.min(100, ((val - min) / (max - min)) * 100)) : 0;
+        el.style.setProperty('--range-pct', pct.toFixed(2) + '%');
+      };
       this.setSpeed.value = String(s.speed);
       this.setSpeedVal.textContent = Number(s.speed).toFixed(1);
+      syncFill(this.setSpeed);
       this.setFontSize.value = String(s.fontSize);
       this.setFontSizeVal.textContent = s.fontSize + 'px';
+      syncFill(this.setFontSize);
       this.setLineHeight.value = String(s.lineHeight);
       this.setLineHeightVal.textContent = Number(s.lineHeight).toFixed(2);
+      syncFill(this.setLineHeight);
       this.setMargin.value = String(s.marginX);
       this.setMarginVal.textContent = s.marginX + '%';
+      syncFill(this.setMargin);
       this.setGuidePos.value = String(s.guidePos);
       this.setGuidePosVal.textContent = s.guidePos + '%';
+      syncFill(this.setGuidePos);
 
       // 同步各参数「− / +」按钮到达上下限时的禁用态
       const bounds = {
@@ -724,6 +730,7 @@
       if (sliderVal !== this._lastSliderVal) {
         this._lastSliderVal = sliderVal;
         this.progressSlider.value = sliderVal;
+        this.progressSlider.style.setProperty('--range-pct', (ratio * 100).toFixed(2) + '%');
       }
       if (pctText !== this._lastPctText) {
         this._lastPctText = pctText;
@@ -938,6 +945,7 @@
       this.lastFrameTime = performance.now();
       this._updatePlayIcon();
       this.scheduleHudHide();
+      if (this.dragState.active && this.dragState.moved) return;
       this.rafId = requestAnimationFrame((ts) => this._loop(ts));
     }
 
@@ -1149,7 +1157,6 @@
       this.dragState.startY = e.clientY;
       this.dragState.startScrollY = this.scrollY;
       this.dragState.moved = false;
-      this.dragState.wasPlaying = this.isPlaying;
       try {
         this.stage.setPointerCapture(e.pointerId);
       } catch (_) {}
@@ -1179,7 +1186,7 @@
       } catch (_) {}
 
       if (this.dragState.moved) {
-        if (this.dragState.wasPlaying && this.isPlaying && !this.rafId) {
+        if (this.isPlaying && !this.rafId) {
           this.lastFrameTime = performance.now();
           this.rafId = requestAnimationFrame((ts) => this._loop(ts));
         }
@@ -1192,7 +1199,7 @@
 
     _onPointerCancel(e) {
       if (!this.dragState.active || e.pointerId !== this.dragState.pointerId) return;
-      const shouldResume = this.dragState.moved && this.dragState.wasPlaying && this.isPlaying && !this.rafId;
+      const shouldResume = this.dragState.moved && this.isPlaying && !this.rafId;
       this.dragState.active = false;
       this.dragState.moved = false;
       try {
@@ -1228,7 +1235,7 @@
       const isRangeInput = tag === 'INPUT' && inputType === 'range';
 
       // 原生按钮聚焦时保留 Space / Enter 的默认点击激活语义
-      if (isInteractiveButton && (key === ' ' || key === 'Enter')) {
+      if ((isInteractiveButton || tag === 'INPUT') && (key === ' ' || key === 'Enter')) {
         return;
       }
 

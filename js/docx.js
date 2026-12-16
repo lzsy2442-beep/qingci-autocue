@@ -500,7 +500,7 @@
       if (val) {
         const lower = val.toLowerCase();
         if (headingStyleIds.has(lower)) return true;
-        if (/^(heading|标题)\s*[1-3]$/i.test(val) || /^[1-3]$/.test(val)) return true;
+        if (/^(heading|标题)\s*[1-3]$/i.test(val)) return true;
       }
     }
     const outlineEl = findFirstChild(pPr, 'outlinelvl');

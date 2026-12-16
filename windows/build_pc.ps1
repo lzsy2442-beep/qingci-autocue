@@ -96,35 +96,52 @@ if ($WebView2PackageSha256 -notmatch '^[a-fA-F0-9]{64}$') {
     throw "指定其他 WebView2 版本时，请用 -WebView2PackageSha256 提供已核实的 NuGet SHA-256"
 }
 $package = Join-Path $ResolvedToolsRoot ("webview2-" + $WebView2Version + ".zip")
-if (-not (Test-Path -LiteralPath $package -PathType Leaf)) {
-    Write-Host "[1/6] 正在下载 Microsoft.Web.WebView2 ($WebView2Version)..."
-    $tmpNupkg = $package + "." + [Guid]::NewGuid().ToString("N") + ".download"
-    $url = "https://api.nuget.org/v3-flatcontainer/microsoft.web.webview2/$WebView2Version/microsoft.web.webview2.$WebView2Version.nupkg"
-    [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-    try {
-        Invoke-WebRequest -Uri $url -OutFile $tmpNupkg -UseBasicParsing
-        if ((Get-FileHash -LiteralPath $tmpNupkg -Algorithm SHA256).Hash -ne $WebView2PackageSha256) {
-            throw "下载的 WebView2 包 SHA-256 校验失败"
-        }
-        Move-Item -LiteralPath $tmpNupkg -Destination $package
-    } finally {
-        Remove-Item -LiteralPath $tmpNupkg -Force -ErrorAction SilentlyContinue
+$cacheMutex = [Threading.Mutex]::new($false, ("LitePrompter-WebView2-" + $WebView2Version))
+$cacheHeld = $false
+try {
+    try { $cacheHeld = $cacheMutex.WaitOne(120000) }
+    catch [Threading.AbandonedMutexException] { $cacheHeld = $true }
+    if (-not $cacheHeld) {
+        throw "等待其他构建完成 WebView2 ($WebView2Version) 缓存下载超时"
     }
-} else {
-    Write-Host "[1/6] 正在核验已缓存的 Microsoft.Web.WebView2 ($WebView2Version)..."
+
+    $needsDownload = $true
+    if (Test-Path -LiteralPath $package -PathType Leaf) {
+        Write-Host "[1/6] 正在核验已缓存的 Microsoft.Web.WebView2 ($WebView2Version)..."
+        if ((Get-FileHash -LiteralPath $package -Algorithm SHA256).Hash -eq $WebView2PackageSha256) {
+            $needsDownload = $false
+        } else {
+            Write-Warning "WebView2 缓存包校验不匹配，准备重新下载：$package"
+            Remove-Item -LiteralPath $package -Force -ErrorAction SilentlyContinue
+        }
+    }
+    if ($needsDownload) {
+        Write-Host "[1/6] 正在下载 Microsoft.Web.WebView2 ($WebView2Version)..."
+        $tmpNupkg = $package + "." + [Guid]::NewGuid().ToString("N") + ".download"
+        $url = "https://api.nuget.org/v3-flatcontainer/microsoft.web.webview2/$WebView2Version/microsoft.web.webview2.$WebView2Version.nupkg"
+        [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+        try {
+            Invoke-WebRequest -Uri $url -OutFile $tmpNupkg -UseBasicParsing
+            if ((Get-FileHash -LiteralPath $tmpNupkg -Algorithm SHA256).Hash -ne $WebView2PackageSha256) {
+                throw "下载的 WebView2 包 SHA-256 校验失败"
+            }
+            Move-Item -LiteralPath $tmpNupkg -Destination $package -Force
+        } finally {
+            Remove-Item -LiteralPath $tmpNupkg -Force -ErrorAction SilentlyContinue
+        }
+    }
+} finally {
+    if ($cacheHeld) { $cacheMutex.ReleaseMutex() }
+    $cacheMutex.Dispose()
 }
 
 if ((Get-FileHash -LiteralPath $package -Algorithm SHA256).Hash -ne $WebView2PackageSha256) {
     throw "WebView2 缓存包 SHA-256 校验失败：$package"
 }
-$BuildDir = Join-Path $ResolvedToolsRoot "pc-build-stage"
-if (Test-Path -LiteralPath $BuildDir) {
-    $stageItem = Get-Item -LiteralPath $BuildDir
-    if ($stageItem.FullName -ne $BuildDir -or ($stageItem.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
-        throw "Windows 构建目录不是预期的普通目录：$BuildDir"
-    }
-    Remove-Item -LiteralPath $BuildDir -Recurse -Force
-}
+. (Join-Path $ProjectRoot 'build-common.ps1')
+Invoke-LiteBuild $ResolvedToolsRoot $OutSetup {
+param($BuildDir)
+$setupStage = Join-Path $BuildDir "Setup.exe"
 $Wv2Dir = Join-Path $BuildDir "webview2"
 Expand-Archive -LiteralPath $package -DestinationPath $Wv2Dir
 $Wv2CoreDll = Join-Path $Wv2Dir "lib\net462\Microsoft.Web.WebView2.Core.dll"
@@ -259,14 +276,17 @@ Write-Host "[6/6] 封装独立 Windows 安装包 ($OutSetup)..."
     /reference:System.dll /reference:System.Drawing.dll /reference:System.Windows.Forms.dll `
     /reference:System.IO.Compression.dll /reference:System.IO.Compression.FileSystem.dll `
     "/resource:$PayloadZip,payload.zip" `
-    "/out:$OutSetup" $SetupCs $InstallFilesCs $BuildMetaCs
-if ($LASTEXITCODE -ne 0 -or -not (Test-Path $OutSetup)) {
+    "/out:$setupStage" $SetupCs $InstallFilesCs $BuildMetaCs
+if ($LASTEXITCODE -ne 0 -or -not (Test-Path $setupStage)) {
     throw "编译 Windows 安装包失败"
 }
-Sign-ReleaseExecutable $OutSetup
+Sign-ReleaseExecutable $setupStage
+Publish-LitePackage $setupStage $OutSetup
 
 $item = Get-Item $OutSetup
 $kb = [math]::Round($item.Length / 1024.0, 1)
 Write-Host ""
 Write-Host "Windows PC 安装包构建成功: $($item.FullName) ($kb KiB / $($item.Length) 字节)"
 Write-Host "载荷内含文件: LitePrompter.ico, LitePrompter.exe, Uninstall.exe, WebView2Loader.dll, Microsoft.Web.WebView2.*.dll"
+
+}

@@ -57,6 +57,31 @@
 
   // 同标签页内 Promise 队列，配合浏览器级 Web Locks 或 localStorage 租约锁实现跨标签 + 同页串行临界区
   let localLockChain = Promise.resolve();
+  // 记录已提交的延迟 v1 迁移映射与基线版本，防止后续重试或恢复备份触发后覆盖同 ID 新版孤儿稿
+  const deferredMigrationRemap = createNullMap();
+  const deferredMigrationOriginals = new Map();
+  let lastCommittedMigratedScripts = [];
+
+  function createNullMap() {
+    return Object.create(null);
+  }
+
+  function setNullMapEntry(mapObj, key, value) {
+    if (!mapObj || !isSafeId(key) || !isSafeId(value)) return;
+    Object.defineProperty(mapObj, key, {
+      value: value,
+      enumerable: true,
+      configurable: true,
+      writable: true
+    });
+  }
+
+  function getOwnMappedId(mapObj, id) {
+    if (!mapObj || !isSafeId(id)) return '';
+    if (!Object.prototype.hasOwnProperty.call(mapObj, id)) return '';
+    const mapped = mapObj[id];
+    return isSafeId(mapped) ? mapped : '';
+  }
 
   function hasWebLocks() {
     return typeof navigator !== 'undefined' && Boolean(navigator.locks) && typeof navigator.locks.request === 'function';
@@ -304,13 +329,13 @@
   }
 
   function normalizeScript(item, forcedId, opts) {
-    if (!item || typeof item !== 'object' || Array.isArray(item)) return null;
+    if (!item || typeof item.content !== 'string' || Array.isArray(item)) return null;
     const options = opts || {};
     const now = Date.now();
     const rev = Number(item.rev);
     const rawId = typeof item.id === 'string' ? item.id.trim() : '';
     const resolvedId = forcedId && isSafeId(forcedId) ? forcedId : isSafeId(rawId) ? rawId : uid();
-    const rawContent = typeof item.content === 'string' ? item.content : '';
+    const rawContent = item.content;
     const content =
       options.preserveContentLength || rawContent.length <= MAX_SCRIPT_CONTENT_LEN
         ? rawContent
@@ -336,6 +361,17 @@
     return safeStorageSet(KEYS.V1_MIGRATED, '1');
   }
 
+  function isMatchingMigratedLegacyDraft(candidate, legacyDraft) {
+    if (!candidate || !legacyDraft) return false;
+    if (candidate.content !== legacyDraft.content) return false;
+    if (Number(candidate.createdAt || 0) !== Number(legacyDraft.createdAt || 0)) return false;
+    if (Number(candidate.updatedAt || 0) !== Number(legacyDraft.updatedAt || 0)) return false;
+    if (Boolean(candidate.pinned) !== Boolean(legacyDraft.pinned)) return false;
+    if (candidate.migratedFromDraftId && candidate.migratedFromDraftId === legacyDraft.id) return true;
+    const baseTitle = legacyDraft.title || '未命名提词稿';
+    return candidate.title === legacyDraft.title || candidate.title === baseTitle + '（草稿备份）';
+  }
+
   function loadDetachedDrafts() {
     const drafts = [];
     const seen = new Set();
@@ -354,27 +390,86 @@
         const sc = normalizeScript(parsed.data, id, { preserveContentLength: true });
         if (sc) {
           seen.add(sc.id);
+          sc.draftPersisted = true;
+          if (typeof parsed.data.migratedFromDraftId === 'string' && isSafeId(parsed.data.migratedFromDraftId)) {
+            sc.migratedFromDraftId = parsed.data.migratedFromDraftId;
+          }
+          if (typeof parsed.data.recoveredFromId === 'string' && isSafeId(parsed.data.recoveredFromId)) {
+            sc.recoveredFromId = parsed.data.recoveredFromId;
+          }
           drafts.push(sc);
         }
       }
     } catch (_) {}
 
-    // 2. 兼容读取旧版数组键并自动平滑迁移到独立键
+    // 2. 兼容读取旧版数组键并自动平滑迁移到独立键（识别已迁移副本防重复，写盘失败时仍返回内存待迁移草稿）
     const legacyRes = safeStorageGet(KEYS.DETACHED_DRAFTS);
     if (legacyRes.ok && legacyRes.value) {
       const parsed = safeJsonParse(legacyRes.value);
       if (parsed.ok && Array.isArray(parsed.data)) {
-        let allMigrated = true;
+        const byId = new Map(drafts.map((d) => [d.id, d]));
+        const remainingLegacy = [];
         parsed.data.forEach((raw) => {
           const sc = normalizeScript(raw, null, { preserveContentLength: true });
-          if (sc && !seen.has(sc.id)) {
+          if (!sc) {
+            if (raw !== null && raw !== undefined) remainingLegacy.push(raw);
+            return;
+          }
+          if (seen.has(sc.id)) {
+            const existing = byId.get(sc.id);
+            const sameDraft =
+              existing &&
+              existing.content === sc.content &&
+              existing.title === sc.title &&
+              Boolean(existing.pinned) === Boolean(sc.pinned) &&
+              Number(existing.createdAt || 0) === Number(sc.createdAt || 0) &&
+              Number(existing.updatedAt || 0) === Number(sc.updatedAt || 0);
+            if (sameDraft || drafts.some((d) => isMatchingMigratedLegacyDraft(d, sc))) return;
+
+            let newId = uid();
+            while (seen.has(newId)) newId = uid();
+            const migratedCopy = Object.assign({}, sc, {
+              id: newId,
+              title: (sc.title || '未命名提词稿') + '（草稿备份）',
+              migratedFromDraftId: sc.id
+            });
+            const wCopy = safeStorageSet(KEYS.DETACHED_DRAFT_PREFIX + migratedCopy.id, JSON.stringify(migratedCopy));
+            if (wCopy.ok) {
+              seen.add(migratedCopy.id);
+              byId.set(migratedCopy.id, migratedCopy);
+              migratedCopy.draftPersisted = true;
+              drafts.push(migratedCopy);
+            } else {
+              remainingLegacy.push(raw);
+              migratedCopy.draftPersisted = false;
+              migratedCopy.migrationPending = true;
+              seen.add(migratedCopy.id);
+              byId.set(migratedCopy.id, migratedCopy);
+              drafts.push(migratedCopy);
+            }
+            return;
+          }
+
+          const w = safeStorageSet(KEYS.DETACHED_DRAFT_PREFIX + sc.id, JSON.stringify(sc));
+          if (w.ok) {
             seen.add(sc.id);
+            byId.set(sc.id, sc);
+            sc.draftPersisted = true;
             drafts.push(sc);
-            const w = safeStorageSet(KEYS.DETACHED_DRAFT_PREFIX + sc.id, JSON.stringify(sc));
-            if (!w.ok) allMigrated = false;
+          } else {
+            remainingLegacy.push(raw);
+            sc.draftPersisted = false;
+            sc.migrationPending = true;
+            seen.add(sc.id);
+            byId.set(sc.id, sc);
+            drafts.push(sc);
           }
         });
-        if (allMigrated) safeStorageRemove(KEYS.DETACHED_DRAFTS);
+        if (remainingLegacy.length === 0) {
+          safeStorageRemove(KEYS.DETACHED_DRAFTS);
+        } else if (remainingLegacy.length !== parsed.data.length) {
+          safeStorageSet(KEYS.DETACHED_DRAFTS, JSON.stringify(remainingLegacy));
+        }
       }
     }
 
@@ -389,10 +484,44 @@
     }
     const norm = normalizeScript(script);
     if (!norm) return { ok: false, error: 'invalid_script' };
-    return safeStorageSet(KEYS.DETACHED_DRAFT_PREFIX + norm.id, JSON.stringify(norm));
+    const key = KEYS.DETACHED_DRAFT_PREFIX + norm.id;
+    const prior = safeStorageGet(key);
+    if (!prior.ok) return prior;
+    const previous = prior.value && safeJsonParse(prior.value).data;
+    if ((prior.value !== null && (!previous || (previous.writeToken || '') !== norm.writeToken)) ||
+        (prior.value === null && script.draftPersisted)) {
+      return { ok: false, conflict: true, error: 'version_conflict' };
+    }
+    norm.writeToken = makeWriteToken();
+    const migratedFromDraftId =
+      (typeof script.migratedFromDraftId === 'string' && isSafeId(script.migratedFromDraftId) && script.migratedFromDraftId) ||
+      (previous && typeof previous.migratedFromDraftId === 'string' && isSafeId(previous.migratedFromDraftId) && previous.migratedFromDraftId) ||
+      '';
+    const recoveredFromId =
+      (typeof script.recoveredFromId === 'string' && isSafeId(script.recoveredFromId) && script.recoveredFromId) ||
+      (previous && typeof previous.recoveredFromId === 'string' && isSafeId(previous.recoveredFromId) && previous.recoveredFromId) ||
+      '';
+    const payloadToStore = Object.assign({}, norm);
+    if (migratedFromDraftId) payloadToStore.migratedFromDraftId = migratedFromDraftId;
+    if (recoveredFromId) payloadToStore.recoveredFromId = recoveredFromId;
+    const result = safeStorageSet(key, JSON.stringify(payloadToStore));
+    if (result.ok) {
+      Object.assign(script, { writeToken: norm.writeToken, draftPersisted: true });
+      if (migratedFromDraftId) script.migratedFromDraftId = migratedFromDraftId;
+      if (recoveredFromId) script.recoveredFromId = recoveredFromId;
+    }
+    return result;
   }
 
-  function removeDetachedDraft(id) {
+  function removeDetachedDraft(id, expectedToken) {
+    if (typeof expectedToken === 'string') {
+      const prior = safeStorageGet(KEYS.DETACHED_DRAFT_PREFIX + id);
+      if (!prior.ok) return prior;
+      const previous = prior.value && safeJsonParse(prior.value).data;
+      if (prior.value !== null && (!previous || (previous.writeToken || '') !== expectedToken)) {
+        return { ok: false, conflict: true, error: 'version_conflict' };
+      }
+    }
     if (!isSafeId(id)) return { ok: true };
 
     // 1. 先清理旧版数组键中的同 ID 副本并校验结果；若失败则立即中止，保留新版独立键防止丢失较新正文
@@ -488,7 +617,8 @@
         hadInvalidEntry = true;
       }
     });
-    return { ok: true, missing: false, ids: ids, hadInvalidEntry: hadInvalidEntry };
+    if (hadInvalidEntry) return { ok: false, error: 'corrupted_index', ids, rawValue: res.value };
+    return { ok: true, missing: false, ids };
   }
 
   function writeIndex(ids) {
@@ -603,18 +733,39 @@
 
     if (!legacyScripts.length) return idxRes;
 
+    legacyScripts = legacyScripts.slice();
     const createdFreshIds = [];
+    const createdBaseline = [];
     const writtenIds = [];
+    const idRemap = createNullMap();
     for (let i = 0; i < legacyScripts.length; i++) {
       const sc = legacyScripts[i];
-      const existed = safeStorageGet(KEYS.ITEM_PREFIX + sc.id).value !== null;
-      const w = safeStorageSet(KEYS.ITEM_PREFIX + sc.id, JSON.stringify(sc));
+      const origId = sc.id;
+      const prior = safeStorageGet(KEYS.ITEM_PREFIX + origId);
+      if (!prior.ok) {
+        createdFreshIds.forEach(id => safeStorageRemove(KEYS.ITEM_PREFIX + id));
+        return prior;
+      }
+      // 保留同 ID 孤儿稿，旧版正文另存并记录 idRemap；失败时只需删除本轮新键。
+      if (prior.value !== null) {
+        const existing = readScriptById(origId);
+        if (existing) writtenIds.push(existing.id);
+        let newId = uid();
+        while (writtenIds.indexOf(newId) !== -1 || safeStorageGet(KEYS.ITEM_PREFIX + newId).value !== null) {
+          newId = uid();
+        }
+        legacyScripts[i] = Object.assign({}, sc, { id: newId, title: sc.title + '（旧版）' });
+        setNullMapEntry(idRemap, origId, newId);
+      }
+      const migrated = legacyScripts[i];
+      const w = safeStorageSet(KEYS.ITEM_PREFIX + migrated.id, JSON.stringify(migrated));
       if (!w.ok) {
         createdFreshIds.forEach((id) => safeStorageRemove(KEYS.ITEM_PREFIX + id));
         return { ok: false, error: w.error, ids: null };
       }
-      if (!existed) createdFreshIds.push(sc.id);
-      writtenIds.push(sc.id);
+      createdFreshIds.push(migrated.id);
+      createdBaseline.push({ id: migrated.id, rev: migrated.rev, writeToken: migrated.writeToken });
+      writtenIds.push(migrated.id);
     }
 
     const idxWrite = writeIndex(writtenIds);
@@ -632,7 +783,23 @@
       return { ok: false, error: flagWrite.error, ids: null };
     }
 
-    return { ok: true, missing: false, ids: writtenIds, migratedScripts: legacyScripts };
+    Object.keys(idRemap).forEach((origId) => {
+      setNullMapEntry(deferredMigrationRemap, origId, idRemap[origId]);
+    });
+    createdBaseline.forEach((item) => {
+      deferredMigrationOriginals.set(item.id, { rev: item.rev, writeToken: item.writeToken });
+    });
+    const migratedScripts = writtenIds.map(readScriptById).filter(Boolean);
+    lastCommittedMigratedScripts = migratedScripts.slice();
+
+    return {
+      ok: true,
+      missing: false,
+      ids: writtenIds,
+      didMigrate: true,
+      idRemap: idRemap,
+      migratedScripts: migratedScripts
+    };
   }
 
   function inspectStorageHealth() {
@@ -640,13 +807,13 @@
     if (!idxRes.ok) {
       return { healthy: false, reason: idxRes.error, corruptIds: [], orphanScripts: [] };
     }
-    if (idxRes.missing) {
+    if (idxRes.missing || !idxRes.ids.length) {
       const orphanScripts = scanExistingScriptItems();
       const legacy = isV1Migrated() ? { ok: true, empty: true } : readLegacyScriptsRaw();
       if (!legacy.ok && legacy.error === 'corrupted_legacy') {
         return { healthy: false, reason: 'corrupted_legacy', corruptIds: [], orphanScripts: orphanScripts };
       }
-      return { healthy: true, reason: 'missing', corruptIds: [], orphanScripts: orphanScripts };
+      return { healthy: true, reason: idxRes.missing ? 'missing' : 'ok', corruptIds: [], orphanScripts: orphanScripts };
     }
 
     const corruptIds = [];
@@ -655,7 +822,7 @@
       if (!readScriptById(id)) corruptIds.push(id);
     });
     const orphanScripts = scanExistingScriptItems(indexedSet);
-    const healthy = corruptIds.length === 0 && !idxRes.hadInvalidEntry;
+    const healthy = corruptIds.length === 0;
     return {
       healthy: healthy,
       reason: corruptIds.length === idxRes.ids.length && idxRes.ids.length > 0 ? 'all_items_corrupted' : corruptIds.length > 0 ? 'partial_corrupted' : 'ok',
@@ -734,7 +901,12 @@
       // 空索引数组 [] 且尚未完成迁移时，才检查是否有未迁移的 v1 数据；已迁移过则视为空库绝不复活旧稿
       if (!isV1Migrated()) {
         const legacy = readLegacyScriptsRaw();
-        if (legacy.ok && !legacy.empty) {
+        if (!legacy.ok) {
+          return { scripts: orphanScripts.length ? orphanScripts : createDefaultScripts(),
+            status: 'corrupted', indexLocked: true, corruptIds: [], orphanScripts,
+            errorMessage: '旧版稿库损坏，请在导入/导出中备份并修复索引。' };
+        }
+        if (!legacy.empty) {
           const migRes = ensurePendingLegacyMigration(false, legacy.scripts);
           if (migRes.ok) {
             return { scripts: migRes.migratedScripts, status: 'ok', corruptIds: [], orphanScripts: [], errorMessage: '' };
@@ -754,7 +926,7 @@
       const initRes = saveScriptItem(fresh[0], { force: true, keepRev: true });
       if (initRes.ok) markV1Migrated();
       return {
-        scripts: fresh,
+        scripts: initRes.ok ? [initRes.script] : fresh,
         status: initRes.ok ? 'ok' : 'write_restricted',
         corruptIds: [],
         orphanScripts: orphanScripts,
@@ -811,7 +983,7 @@
     const seedRes = saveScriptsBulk(defaults, { replaceIndex: true });
     if (seedRes.ok) markV1Migrated();
     return {
-      scripts: defaults,
+      scripts: seedRes.ok ? defaults.map(sc => readScriptById(sc.id) || sc) : defaults,
       status: seedRes.ok ? 'seeded' : 'write_restricted',
       corruptIds: [],
       orphanScripts: scanExistingScriptItems(new Set(defaults.map((d) => d.id))),
@@ -833,10 +1005,10 @@
     // 必须先成功留存损坏原值的只读备份，备份失败绝不覆盖原索引
     const idxRaw = safeStorageGet(KEYS.INDEX);
     const legacyRaw = safeStorageGet(KEYS.LEGACY_SCRIPTS);
-    const rawToBackup = idxRaw.ok && idxRaw.value !== null ? idxRaw.value : legacyRaw.ok && legacyRaw.value !== null ? legacyRaw.value : null;
+    const rawToBackup = health.reason === 'corrupted_legacy' ? legacyRaw.value : idxRaw.ok && idxRaw.value !== null ? idxRaw.value : legacyRaw.ok && legacyRaw.value !== null ? legacyRaw.value : null;
 
     if (rawToBackup !== null) {
-      const stampedKey = KEYS.CORRUPT_INDEX_BACKUP + '_' + Date.now();
+      const stampedKey = KEYS.CORRUPT_INDEX_BACKUP + '_' + uid();
       let backupRes = safeStorageSet(stampedKey, rawToBackup);
       if (!backupRes.ok) {
         backupRes = safeStorageSet(KEYS.CORRUPT_INDEX_BACKUP, rawToBackup);
@@ -846,11 +1018,61 @@
       }
     }
 
-    return saveScriptsBulk(scripts, {
-      replaceIndex: true,
-      allowOverwriteCorruptIndex: true,
-      skipExistingIds: false
-    });
+    // 仅重建索引。锁内重新读取所有有效记录，并合并尚未迁移的健康 v1 旧稿，避免重标后隐藏可迁移旧库
+    const current = readIndex();
+    const ids = (current.ids || []).filter(id => readScriptById(id));
+    const known = new Set(ids);
+    for (const sc of scanExistingScriptItems(known)) {
+      if (readScriptById(sc.id)) {
+        known.add(sc.id);
+        ids.push(sc.id);
+      }
+    }
+    const needsMarker = !isV1Migrated();
+    const createdV1Ids = [];
+    if (needsMarker) {
+      const legacy = readLegacyScriptsRaw();
+      if (!legacy.ok && legacy.error !== 'corrupted_legacy') {
+        return { ok: false, error: legacy.error || 'storage_disabled', savedCount: 0 };
+      }
+      if (legacy.ok && !legacy.empty && legacy.scripts.length > 0) {
+        for (let i = 0; i < legacy.scripts.length; i++) {
+          let v1sc = legacy.scripts[i];
+          let targetId = v1sc.id;
+          if (known.has(targetId) || safeStorageGet(KEYS.ITEM_PREFIX + targetId).value !== null) {
+            let newId = uid();
+            while (known.has(newId) || safeStorageGet(KEYS.ITEM_PREFIX + newId).value !== null) {
+              newId = uid();
+            }
+            v1sc = Object.assign({}, v1sc, {
+              id: newId,
+              title: (v1sc.title || '未命名提词稿') + '（旧版）'
+            });
+            targetId = newId;
+          }
+          const wv1 = safeStorageSet(KEYS.ITEM_PREFIX + targetId, JSON.stringify(v1sc));
+          if (!wv1.ok) {
+            createdV1Ids.forEach((cid) => safeStorageRemove(KEYS.ITEM_PREFIX + cid));
+            return { ok: false, error: wv1.error, savedCount: 0 };
+          }
+          createdV1Ids.push(targetId);
+          known.add(targetId);
+          ids.push(targetId);
+        }
+      }
+      const marked = markV1Migrated();
+      if (!marked.ok) {
+        createdV1Ids.forEach((cid) => safeStorageRemove(KEYS.ITEM_PREFIX + cid));
+        return marked;
+      }
+    }
+    const written = writeIndex(ids);
+    if (!written.ok) {
+      createdV1Ids.forEach((cid) => safeStorageRemove(KEYS.ITEM_PREFIX + cid));
+      if (needsMarker) safeStorageRemove(KEYS.V1_MIGRATED);
+      return written;
+    }
+    return { ok: true, indexedIds: ids, savedCount: ids.length, migratedV1Count: createdV1Ids.length };
   }
 
   /**
@@ -900,30 +1122,65 @@
       return { ok: false, error: idxRes.error };
     }
 
+    // 若本次或此前已提交延迟 v1 迁移：
+    // 1) 仅认可自身显式记录的安全字符串映射（防 constructor/toString/__proto__ 原型污染），将未落盘编辑导向新 ID；
+    // 2) 允许未落盘旧稿首次写盘更新由迁移创建的同名基线记录，若另一页已率先更新则正常拦截冲突。
+    const activeRemap = idxRes.didMigrate ? idxRes.idRemap : deferredMigrationRemap;
+    const unpersistedMode = !options.requireExistsInIndex;
+    let migratedFromId = '';
+    const remappedTargetId = unpersistedMode ? getOwnMappedId(activeRemap, normalized.id) : '';
+    if (remappedTargetId) {
+      migratedFromId = normalized.id;
+      normalized.id = remappedTargetId;
+    }
+
+    function withMigrationMeta(result) {
+      const out = Object.assign({}, result);
+      if (migratedFromId) out.migratedFromId = migratedFromId;
+      if (idxRes.didMigrate) {
+        out.idRemap = idxRes.idRemap;
+        out.newlyMigratedScripts = idxRes.migratedScripts;
+      } else if (migratedFromId || remappedTargetId) {
+        out.idRemap = activeRemap;
+        out.newlyMigratedScripts = lastCommittedMigratedScripts;
+      }
+      return out;
+    }
+
     const currentIds = Array.isArray(idxRes.ids) ? idxRes.ids : [];
     const existsInIndex = currentIds.indexOf(normalized.id) !== -1;
 
-    if (options.requireExistsInIndex && !idxRes.missing && !existsInIndex) {
-      return { ok: false, deletedRemotely: true, error: 'deleted_remotely' };
+    if (options.requireExistsInIndex && !existsInIndex) {
+      return withMigrationMeta({ ok: false, deletedRemotely: true, error: 'deleted_remotely' });
     }
 
     const existing = readScriptById(normalized.id);
-    if (!options.force && existing) {
-      const revConflict = typeof options.expectedRev === 'number' && existing.rev > options.expectedRev;
+    if (!existing && options.requireExistsInIndex && !options.force) {
+      return withMigrationMeta({ ok: false, deletedRemotely: true, error: 'deleted_remotely' });
+    }
+    const origBaseline = unpersistedMode ? deferredMigrationOriginals.get(normalized.id) : null;
+    const matchesMigrationBaseline = Boolean(
+      origBaseline &&
+      existing &&
+      existing.rev === origBaseline.rev &&
+      existing.writeToken === origBaseline.writeToken
+    );
+    const justMigratedUnpersisted = Boolean(idxRes.didMigrate && unpersistedMode);
+    if (!options.force && !justMigratedUnpersisted && !matchesMigrationBaseline && existing) {
+      const revConflict = typeof options.expectedRev === 'number' && existing.rev !== options.expectedRev;
       const tokenConflict =
         typeof options.expectedRev === 'number' &&
         existing.rev === options.expectedRev &&
-        options.expectedWriteToken &&
-        existing.writeToken &&
+        typeof options.expectedWriteToken === 'string' &&
         existing.writeToken !== options.expectedWriteToken;
 
       if (revConflict || tokenConflict) {
-        return {
+        return withMigrationMeta({
           ok: false,
           conflict: true,
           latest: existing,
           error: 'version_conflict'
-        };
+        });
       }
     }
 
@@ -937,7 +1194,7 @@
     });
 
     const itemWrite = safeStorageSet(KEYS.ITEM_PREFIX + toStore.id, JSON.stringify(toStore));
-    if (!itemWrite.ok) return itemWrite;
+    if (!itemWrite.ok) return withMigrationMeta(itemWrite);
 
     if (!existsInIndex) {
       // 写索引前再即时重读最新索引，最大限度降低无 Web Locks 环境下的并发覆盖
@@ -948,15 +1205,20 @@
         const idxWrite = writeIndex(baseIds);
         if (!idxWrite.ok) {
           if (!existing) safeStorageRemove(KEYS.ITEM_PREFIX + toStore.id);
-          return idxWrite;
+          return withMigrationMeta(idxWrite);
         }
       }
     }
 
-    return { ok: true, script: toStore };
+    deferredMigrationOriginals.delete(toStore.id);
+
+    return withMigrationMeta({
+      ok: true,
+      script: toStore
+    });
   }
 
-  function togglePinById(id) {
+  function togglePinById(id, expected) {
     if (!isSafeId(id)) return { ok: false, error: 'invalid_id' };
     const idxRes = ensurePendingLegacyMigration(false);
     if (!idxRes.ok) {
@@ -972,6 +1234,9 @@
       return { ok: false, deletedRemotely: true, error: 'deleted_remotely' };
     }
 
+    if (expected && (latest.rev !== expected.rev || latest.writeToken !== expected.writeToken)) {
+      return { ok: false, conflict: true, error: 'version_conflict' };
+    }
     const updated = Object.assign({}, latest, {
       pinned: !latest.pinned,
       rev: latest.rev + 1,
@@ -1025,28 +1290,81 @@
 
     const newlyIndexedIds = [];
     const repairedIds = [];
-    const rollbackOps = []; // { id, existedBefore, prevRaw }
+    const recoveredOrphanIds = [];
+    const rescuedScripts = [];
+    const rollbackOps = []; // { id, existedBefore, prevRaw, isRescue, rescueForId, rescueScript, title }
     let skippedCount = 0;
 
-    // 两阶段回滚：先删除全部新建键释放配额，再倒序恢复全部被覆写原值，并记录任何失败的补偿键
+    function attachBulkMigration(res) {
+      if (idxRes.ok && idxRes.didMigrate) {
+        res.didMigrate = true;
+        res.idRemap = idxRes.idRemap;
+        res.newlyMigratedScripts = idxRes.migratedScripts;
+      }
+      return res;
+    }
+
+    // 三阶段安全回滚：
+    // 1. 先清理本轮新建的普通写入键释放配额；
+    // 2. 再倒序恢复所有被覆写原值并核验写回结果；
+    // 3. 仅在配对原键未覆盖或确认恢复成功时才删除抢救副本；若原键写回失败，则保留唯一可读的抢救副本并上报。
     function rollbackAll() {
       const failedIds = [];
+      const failedItems = [];
+      const restoredOkIds = new Set();
+      const overwrittenIds = new Set();
+      const preservedRescueScripts = [];
+
       for (let r = rollbackOps.length - 1; r >= 0; r--) {
         const op = rollbackOps[r];
-        if (!op.existedBefore) {
+        if (op.existedBefore) {
+          overwrittenIds.add(op.id);
+        } else if (!op.isRescue) {
           const rm = safeStorageRemove(KEYS.ITEM_PREFIX + op.id);
-          if (!rm.ok) failedIds.push(op.id);
+          if (!rm.ok) {
+            failedIds.push(op.id);
+            failedItems.push({ id: op.id, title: op.title || op.id });
+          }
         }
       }
       for (let r = rollbackOps.length - 1; r >= 0; r--) {
         const op = rollbackOps[r];
         if (op.existedBefore && op.prevRaw !== null) {
           const rs = safeStorageSet(KEYS.ITEM_PREFIX + op.id, op.prevRaw);
-          if (!rs.ok) failedIds.push(op.id);
+          const verify = rs.ok ? safeStorageGet(KEYS.ITEM_PREFIX + op.id) : { ok: false };
+          if (rs.ok && verify.ok && verify.value === op.prevRaw) {
+            restoredOkIds.add(op.id);
+          } else {
+            failedIds.push(op.id);
+            failedItems.push({ id: op.id, title: op.title || op.id });
+          }
         }
       }
-      return { ok: failedIds.length === 0, failedIds: failedIds };
+      for (let r = rollbackOps.length - 1; r >= 0; r--) {
+        const op = rollbackOps[r];
+        if (!op.existedBefore && op.isRescue) {
+          const canSafeRemove = !overwrittenIds.has(op.rescueForId) || restoredOkIds.has(op.rescueForId);
+          if (canSafeRemove) {
+            const rmRescue = safeStorageRemove(KEYS.ITEM_PREFIX + op.id);
+            if (!rmRescue.ok) {
+              failedIds.push(op.id);
+              failedItems.push({ id: op.id, title: op.title || op.id });
+            }
+          } else if (op.rescueScript) {
+            preservedRescueScripts.push(op.rescueScript);
+          }
+        }
+      }
+      return {
+        ok: failedIds.length === 0,
+        failedIds: failedIds,
+        failedItems: failedItems,
+        preservedRescueScripts: preservedRescueScripts
+      };
     }
+
+    const occupiedIds = new Set(existingIdsInStore);
+    valid.forEach((v) => occupiedIds.add(v.id));
 
     for (let i = 0; i < valid.length; i++) {
       const sc = Object.assign({}, valid[i], { writeToken: makeWriteToken() });
@@ -1054,10 +1372,63 @@
       const existedBefore = prevGet.ok && prevGet.value !== null;
       const healthyExisting = readScriptById(sc.id);
 
-      // 备份合并模式：仅跳过磁盘上已健康存在的同 ID 稿件；若索引存在但正文已损坏，则允许备份修复它！
+      // 备份合并模式：跳过磁盘上已有健康正文且已在索引的稿件；若为健康未入索引孤儿稿，则安全纳入索引同时保留本地原文
       if (options.skipExistingIds && healthyExisting !== null) {
-        skippedCount += 1;
+        if (!existingSet.has(sc.id)) {
+          existingSet.add(sc.id);
+          newlyIndexedIds.push(sc.id);
+          recoveredOrphanIds.push(sc.id);
+        } else {
+          skippedCount += 1;
+        }
         continue;
+      }
+
+      // 若原键下存有内部 ID 错配但正文可读的记录，先用独立 ID 抢救留存，失败则中止覆盖！
+      if (existedBefore && healthyExisting === null) {
+        const salvaged = readScriptForSalvage(sc.id);
+        if (salvaged && (salvaged.content !== sc.content || salvaged.title !== sc.title)) {
+          let rescueId = uid();
+          while (occupiedIds.has(rescueId) || safeStorageGet(KEYS.ITEM_PREFIX + rescueId).value !== null) {
+            rescueId = uid();
+          }
+          occupiedIds.add(rescueId);
+          const rescuedCopy = Object.assign({}, salvaged, {
+            id: rescueId,
+            title: (salvaged.title || '未命名提词稿') + '（抢救原稿）',
+            writeToken: makeWriteToken()
+          });
+          const rw = safeStorageSet(KEYS.ITEM_PREFIX + rescuedCopy.id, JSON.stringify(rescuedCopy));
+          if (!rw.ok) {
+            const rbRescue = rollbackAll();
+            return attachBulkMigration({
+              ok: false,
+              error: rw.error,
+              rollbackIncomplete: !rbRescue.ok,
+              rollbackFailedIds: rbRescue.failedIds,
+              rollbackFailedItems: rbRescue.failedItems,
+              preservedRescueScripts: rbRescue.preservedRescueScripts,
+              savedCount: 0,
+              repairedCount: 0,
+              skippedCount: skippedCount,
+              indexedIds: [],
+              repairedIds: [],
+              recoveredOrphanIds: [],
+              rescuedScripts: []
+            });
+          }
+          rollbackOps.push({
+            id: rescuedCopy.id,
+            existedBefore: false,
+            prevRaw: null,
+            isRescue: true,
+            rescueForId: sc.id,
+            rescueScript: rescuedCopy,
+            title: rescuedCopy.title
+          });
+          newlyIndexedIds.push(rescuedCopy.id);
+          rescuedScripts.push(rescuedCopy);
+        }
       }
 
       const isRepairingCorrupt = options.skipExistingIds && existingSet.has(sc.id) && healthyExisting === null;
@@ -1067,17 +1438,21 @@
         // replaceIndex 模式绝不发布不完整索引，完整回滚保留全部原正文与旧索引
         if (options.replaceIndex) {
           const rb = rollbackAll();
-          return {
+          return attachBulkMigration({
             ok: false,
             error: w.error,
             rollbackIncomplete: !rb.ok,
             rollbackFailedIds: rb.failedIds,
+            rollbackFailedItems: rb.failedItems,
+            preservedRescueScripts: rb.preservedRescueScripts,
             savedCount: 0,
             repairedCount: 0,
             skippedCount: skippedCount,
             indexedIds: [],
-            repairedIds: []
-          };
+            repairedIds: [],
+            recoveredOrphanIds: [],
+            rescuedScripts: []
+          });
         }
 
         // 增量恢复模式：若已有部分成功写入，尝试把已成功条目并入最新索引；若连索引都写不下则完整回滚
@@ -1093,32 +1468,45 @@
           });
           const partialIdx = writeIndex(curBase);
           if (partialIdx.ok) {
-            return {
+            return attachBulkMigration({
               ok: false,
               error: w.error,
               savedCount: newlyIndexedIds.length,
               repairedCount: repairedIds.length,
               skippedCount: skippedCount,
               indexedIds: newlyIndexedIds,
-              repairedIds: repairedIds
-            };
+              repairedIds: repairedIds,
+              recoveredOrphanIds: recoveredOrphanIds,
+              rescuedScripts: rescuedScripts,
+              preservedRescueScripts: []
+            });
           }
         }
         const rb = rollbackAll();
-        return {
+        return attachBulkMigration({
           ok: false,
           error: w.error,
           rollbackIncomplete: !rb.ok,
           rollbackFailedIds: rb.failedIds,
+          rollbackFailedItems: rb.failedItems,
+          preservedRescueScripts: rb.preservedRescueScripts,
           savedCount: 0,
           repairedCount: 0,
           skippedCount: skippedCount,
           indexedIds: [],
-          repairedIds: []
-        };
+          repairedIds: [],
+          recoveredOrphanIds: [],
+          rescuedScripts: []
+        });
       }
 
-      rollbackOps.push({ id: sc.id, existedBefore: existedBefore, prevRaw: existedBefore ? prevGet.value : null });
+      rollbackOps.push({
+        id: sc.id,
+        existedBefore: existedBefore,
+        prevRaw: existedBefore ? prevGet.value : null,
+        isRescue: false,
+        title: sc.title
+      });
 
       if (isRepairingCorrupt) {
         repairedIds.push(sc.id);
@@ -1147,32 +1535,39 @@
     const idxWrite = writeIndex(finalIds);
     if (!idxWrite.ok) {
       const rb = rollbackAll();
-      return {
+      return attachBulkMigration({
         ok: false,
         error: idxWrite.error,
         rollbackIncomplete: !rb.ok,
         rollbackFailedIds: rb.failedIds,
+        rollbackFailedItems: rb.failedItems,
+        preservedRescueScripts: rb.preservedRescueScripts,
         savedCount: 0,
         repairedCount: 0,
         skippedCount: skippedCount,
         indexedIds: [],
-        repairedIds: []
-      };
+        repairedIds: [],
+        recoveredOrphanIds: [],
+        rescuedScripts: []
+      });
     }
 
     if (options.replaceIndex) markV1Migrated();
 
-    return {
+    return attachBulkMigration({
       ok: true,
       savedCount: newlyIndexedIds.length,
       repairedCount: repairedIds.length,
       skippedCount: skippedCount,
       indexedIds: newlyIndexedIds,
-      repairedIds: repairedIds
-    };
+      repairedIds: repairedIds,
+      recoveredOrphanIds: recoveredOrphanIds,
+      rescuedScripts: rescuedScripts,
+      preservedRescueScripts: []
+    });
   }
 
-  function deleteScriptById(id) {
+  function deleteScriptById(id, expected) {
     if (!isSafeId(id)) return { ok: false, error: 'invalid_id' };
     const idxRes = ensurePendingLegacyMigration(false);
     if (!idxRes.ok) {
@@ -1182,6 +1577,12 @@
       };
     }
 
+    if (expected) {
+      const latest = readScriptById(id);
+      if (!latest || latest.rev !== expected.rev || latest.writeToken !== expected.writeToken) {
+        return { ok: false, conflict: true, error: 'version_conflict' };
+      }
+    }
     // 写索引前即时重读最新索引，避免覆盖其他标签页刚新增的稿件
     const latestIdx = readIndex();
     const baseIds = latestIdx.ok && Array.isArray(latestIdx.ids) ? latestIdx.ids : idxRes.ids;
@@ -1307,11 +1708,11 @@
   function saveScriptItemLocked(script, opts) {
     return withStoreLock(() => saveScriptItem(script, opts));
   }
-  function togglePinByIdLocked(id) {
-    return withStoreLock(() => togglePinById(id));
+  function togglePinByIdLocked(id, expected) {
+    return withStoreLock(() => togglePinById(id, expected));
   }
-  function deleteScriptByIdLocked(id) {
-    return withStoreLock(() => deleteScriptById(id));
+  function deleteScriptByIdLocked(id, expected) {
+    return withStoreLock(() => deleteScriptById(id, expected));
   }
   function saveScriptsBulkLocked(scripts, opts) {
     return withStoreLock(() => saveScriptsBulk(scripts, opts));
@@ -1325,8 +1726,8 @@
   function saveDetachedDraftLocked(script) {
     return withStoreLock(() => saveDetachedDraft(script));
   }
-  function removeDetachedDraftLocked(id) {
-    return withStoreLock(() => removeDetachedDraft(id));
+  function removeDetachedDraftLocked(id, expectedToken) {
+    return withStoreLock(() => removeDetachedDraft(id, expectedToken));
   }
 
   NS.Storage = {

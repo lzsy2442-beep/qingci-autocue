@@ -277,6 +277,7 @@ namespace LitePrompterSetup
             string stage = null;
             string backup = null;
             var installed = new System.Collections.Generic.List<string>();
+            var undo = new System.Collections.Generic.Stack<Action>();
             bool keepBackup = false;
             try
             {
@@ -360,7 +361,7 @@ namespace LitePrompterSetup
                 if (createDesktopShortcut)
                 {
                     string desktop = Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);
-                    CreateShortcut(
+                    CreateShortcut(undo,
                         Path.Combine(desktop, AppName + ".lnk"),
                         mainExe,
                         targetDir,
@@ -374,8 +375,15 @@ namespace LitePrompterSetup
                         Environment.GetFolderPath(Environment.SpecialFolder.Programs),
                         AppName
                     );
+                    bool createdStartMenuDir = !Directory.Exists(startMenuDir);
                     Directory.CreateDirectory(startMenuDir);
-                    CreateShortcut(
+                    if (createdStartMenuDir)
+                    {
+                        undo.Push(() => {
+                            try { if (Directory.Exists(startMenuDir)) Directory.Delete(startMenuDir, false); } catch { }
+                        });
+                    }
+                    CreateShortcut(undo,
                         Path.Combine(startMenuDir, AppName + ".lnk"),
                         mainExe,
                         targetDir,
@@ -383,7 +391,7 @@ namespace LitePrompterSetup
                     );
                     if (File.Exists(uninstallExe))
                     {
-                        CreateShortcut(
+                        CreateShortcut(undo,
                             Path.Combine(startMenuDir, "卸载 " + AppName + ".lnk"),
                             uninstallExe,
                             targetDir,
@@ -394,6 +402,7 @@ namespace LitePrompterSetup
 
                 if (onProgress != null) onProgress(92, "正在写入系统应用卸载登记信息…");
                 int estimatedKb = (int)Math.Max(1024, (totalBytes + 1023) / 1024);
+                RememberRegistration(undo);
                 RegisterUninstallEntry(targetDir, mainExe, uninstallExe, estimatedKb);
 
                 if (onProgress != null) onProgress(100, "安装完成");
@@ -402,6 +411,11 @@ namespace LitePrompterSetup
             catch (Exception ex)
             {
                 error = ex.Message;
+                while (undo.Count > 0)
+                {
+                    try { undo.Pop()(); }
+                    catch (Exception rollback) { error += "\n系统登记或快捷方式恢复失败：" + rollback.Message; }
+                }
                 for (int i = installed.Count - 1; i >= 0; i--)
                 {
                     string dest = Path.Combine(targetDir, installed[i]);
@@ -457,8 +471,41 @@ namespace LitePrompterSetup
             }
         }
 
-        private static void CreateShortcut(string shortcutPath, string targetPath, string workingDir, string description)
+        private static void RememberRegistration(System.Collections.Generic.Stack<Action> undo)
         {
+            using (var key = Registry.CurrentUser.OpenSubKey(InstallFiles.RegistryPath))
+            {
+                if (key == null)
+                {
+                    undo.Push(() => Registry.CurrentUser.DeleteSubKeyTree(InstallFiles.RegistryPath, false));
+                    return;
+                }
+                var values = new System.Collections.Generic.Dictionary<string, object>(StringComparer.OrdinalIgnoreCase);
+                var kinds = new System.Collections.Generic.Dictionary<string, RegistryValueKind>();
+                foreach (var name in key.GetValueNames())
+                {
+                    values[name] = key.GetValue(name, null, RegistryValueOptions.DoNotExpandEnvironmentNames);
+                    kinds[name] = key.GetValueKind(name);
+                }
+                undo.Push(() => {
+                    using (var restored = Registry.CurrentUser.CreateSubKey(InstallFiles.RegistryPath))
+                    {
+                        foreach (var name in restored.GetValueNames())
+                            if (!values.ContainsKey(name)) restored.DeleteValue(name, false);
+                        foreach (var pair in values) restored.SetValue(pair.Key, pair.Value, kinds[pair.Key]);
+                    }
+                });
+            }
+        }
+
+        private static void CreateShortcut(System.Collections.Generic.Stack<Action> undo,
+            string shortcutPath, string targetPath, string workingDir, string description)
+        {
+            byte[] original = File.Exists(shortcutPath) ? File.ReadAllBytes(shortcutPath) : null;
+            undo.Push(() => {
+                if (original == null) File.Delete(shortcutPath);
+                else File.WriteAllBytes(shortcutPath, original);
+            });
             Type shellType = Type.GetTypeFromProgID("WScript.Shell");
             if (shellType == null) return;
             object shell = Activator.CreateInstance(shellType);

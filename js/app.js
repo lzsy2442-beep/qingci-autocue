@@ -8,7 +8,7 @@
   const NS = (global.LitePrompter = global.LitePrompter || {});
   const MAX_IMPORT_BYTES = 2 * 1024 * 1024;
   const MAX_DOCX_IMPORT_BYTES = 10 * 1024 * 1024;
-  const EXPECTED_SW_VERSION = 'v1.7.2';
+  const EXPECTED_SW_VERSION = 'v1.7.6';
 
   const state = {
     scripts: [],
@@ -72,20 +72,83 @@
       state.scripts.forEach((s) => state.unpersistedIds.add(s.id));
     }
 
-    // 恢复此前保存在独立草稿区的分离草稿（绝不写回原索引 ID）
+    // 恢复此前保存在独立草稿区的分离草稿：
+    // 1) 同 ID 碰撞且正文不同时拆分为独立恢复副本，并识别历史已拆副本避免重复生成；
+    // 2) 因旧数组迁移写盘失败而仅存内存的草稿同样纳入视图与导出范围，确保用户可导出与后续自动重试。
     const savedDrafts = NS.Storage.loadDetachedDrafts();
     let restoredDraftCount = 0;
+    let migrationPendingCount = 0;
     if (savedDrafts.length > 0) {
-      const existingIds = new Set(state.scripts.map((s) => s.id));
+      const formalMap = new Map(state.scripts.map((s) => [s.id, s]));
+      const existingIds = new Set(formalMap.keys());
+      const restoredList = [];
+
+      function isMatchingRecoveredSplit(candidate, srcDraft) {
+        if (!candidate || !srcDraft) return false;
+        if (formalMap.has(candidate.id) || candidate.id === srcDraft.id) return false;
+        if (candidate.content !== srcDraft.content) return false;
+        if (Number(candidate.createdAt || 0) !== Number(srcDraft.createdAt || 0)) return false;
+        if (Number(candidate.updatedAt || 0) !== Number(srcDraft.updatedAt || 0)) return false;
+        if (candidate.recoveredFromId && candidate.recoveredFromId === srcDraft.id) return true;
+        const baseTitle = srcDraft.title || '未命名提词稿';
+        return candidate.title === srcDraft.title || candidate.title === baseTitle + '（恢复副本）';
+      }
+
+      // 先登记非碰撞草稿（含既有恢复副本），再处理与正式稿同 ID 的碰撞条目
       savedDrafts.forEach((draft) => {
-        if (!existingIds.has(draft.id)) {
-          state.scripts.unshift(draft);
+        if (!formalMap.has(draft.id) && !existingIds.has(draft.id)) {
+          restoredList.push(draft);
           state.detachedDraftIds.add(draft.id);
           state.dirtyIds.add(draft.id);
           existingIds.add(draft.id);
+          if (!draft.draftPersisted || draft.migrationPending) {
+            state.unsavedDraftIds.add(draft.id);
+            state.recoveryFailures.set(draft.id, 'quota_exceeded');
+            migrationPendingCount += 1;
+          }
           restoredDraftCount += 1;
         }
       });
+
+      savedDrafts.forEach((draft) => {
+        if (!formalMap.has(draft.id)) return;
+        const formal = formalMap.get(draft.id);
+        if (formal && formal.content === draft.content && formal.title === draft.title) {
+          NS.Storage.removeDetachedDraft(draft.id, draft.writeToken);
+          return;
+        }
+        if (savedDrafts.some((cand) => isMatchingRecoveredSplit(cand, draft))) {
+          // 前次启动已成功生成恢复副本但清理源键失败，本次直接重清源键，不再制造重复副本
+          NS.Storage.removeDetachedDraft(draft.id, draft.writeToken);
+          return;
+        }
+        let newId = NS.Storage.uid();
+        while (existingIds.has(newId)) newId = NS.Storage.uid();
+        const splitDraft = Object.assign({}, draft, {
+          id: newId,
+          draftPersisted: false,
+          writeToken: '',
+          recoveredFromId: draft.id,
+          title: (draft.title || '未命名提词稿') + '（恢复副本）'
+        });
+        const migSave = NS.Storage.saveDetachedDraft(splitDraft);
+        if (migSave.ok) {
+          NS.Storage.removeDetachedDraft(draft.id, draft.writeToken);
+        } else {
+          state.unsavedDraftIds.add(splitDraft.id);
+          state.recoveryFailures.set(splitDraft.id, migSave.error || 'storage_disabled');
+          migrationPendingCount += 1;
+        }
+        restoredList.unshift(splitDraft);
+        state.detachedDraftIds.add(splitDraft.id);
+        state.dirtyIds.add(splitDraft.id);
+        existingIds.add(splitDraft.id);
+        restoredDraftCount += 1;
+      });
+
+      if (restoredList.length > 0) {
+        state.scripts = restoredList.concat(state.scripts);
+      }
     }
 
     const savedActive = NS.Storage.getActiveId();
@@ -123,6 +186,10 @@
     ) {
       setSaveStatus('error', loaded.status === 'storage_disabled' ? '存储受限' : state.indexLocked ? '索引已锁定' : '数据异常');
       showToast(loaded.errorMessage);
+    } else if (migrationPendingCount > 0) {
+      refreshActiveSaveStatus();
+      syncRecoveryStatus();
+      showToast('有 ' + migrationPendingCount + ' 篇旧草稿迁移待重试（仅在当前页面），请尽快导出或清理存储空间');
     } else if (restoredDraftCount > 0) {
       showToast('已恢复 ' + restoredDraftCount + ' 份独立暂存草稿，可在顶部横幅点击「另存为新稿件」');
     } else if (state.orphanCount > 0 && loaded.errorMessage) {
@@ -261,7 +328,7 @@
     dom.btnQuickPaste.addEventListener('click', () => {
       requestAccess('clipboard', async () => {
         const result = await readForPaste();
-        if (result) openPasteModal(result);
+        if (result) await openPasteModal(result);
       },
         () => openPasteModal({ ok: true, text: '' }));
     });
@@ -589,6 +656,25 @@
     dom.btnExportUnsaved.title = error ? formatWriteError(error) : '';
   }
 
+  function refreshActiveSaveStatus() {
+    const active = getActiveScript();
+    if (state.indexLocked) {
+      setSaveStatus('error', '索引已锁定');
+    } else if (active && state.detachedDraftIds.has(active.id)) {
+      setSaveStatus('error', state.unsavedDraftIds.has(active.id) ? '草稿仅内存' : '已暂存草稿区');
+    } else if (active && active.content.length > NS.Storage.MAX_SCRIPT_CONTENT_LEN) {
+      setSaveStatus('error', '超出 50 万字上限');
+    } else if (active && state.recoveryFailures.has(active.id)) {
+      setSaveStatus('error', '恢复未落盘，请导出');
+    } else if (active && (state.dirtyIds.has(active.id) || state.unpersistedIds.has(active.id))) {
+      setSaveStatus('error', '未保存（待重试）');
+    } else if (state.dirtyIds.size > 0 || state.unpersistedIds.size > 0) {
+      setSaveStatus('error', '部分未保存');
+    } else {
+      setSaveStatus('saved', '已本地保存');
+    }
+  }
+
   function refreshHealthFlagsFromDisk() {
     const health = NS.Storage.inspectStorageHealth();
     state.corruptIds = health.corruptIds || [];
@@ -642,6 +728,7 @@
     if (errCode === 'corrupted_index_locked') {
       return '原有本地索引已损坏且受保护，请在右上角「导入/导出」中修复索引或恢复备份';
     }
+    if (errCode === 'version_conflict') return '另一页面已修改稿件，请检查最新内容后重试';
     if (errCode === 'already_repaired') return '另一标签页已修复索引，当前列表已同步';
     if (extra && extra.rollbackIncomplete) {
       return '写入失败且有 ' + (extra.rollbackFailedIds ? extra.rollbackFailedIds.length : 1) + ' 条原记录未能完全回滚，请立即导出当前文稿备份';
@@ -655,29 +742,39 @@
   function finalizeIndexUnlock(persistedIds) {
     state.indexLocked = false;
     state.corruptIds = [];
-    const persistedSet = new Set(persistedIds || []);
-
-    state.scripts.forEach((sc) => {
-      if (persistedSet.has(sc.id)) {
-        const fresh = NS.Storage.readScriptById(sc.id);
-        if (fresh) Object.assign(sc, fresh);
-        state.dirtyIds.delete(sc.id);
-        state.unpersistedIds.delete(sc.id);
-        state.detachedDraftIds.delete(sc.id);
-        cleanupSavedCheckpoint(sc.id, Infinity);
-        state.recoveryFailures.delete(sc.id);
+    const ids = NS.Storage.readIndex().ids || persistedIds || [];
+    const disk = ids.map(NS.Storage.readScriptById).filter(Boolean);
+    const edited = state.scripts.filter(sc => state.dirtyIds.has(sc.id) || state.unpersistedIds.has(sc.id));
+    for (const sc of edited) {
+      if (state.detachedDraftIds.has(sc.id)) continue;
+      const stored = disk.find(item => item.id === sc.id);
+      if (!stored || stored.rev !== sc.rev || stored.writeToken !== sc.writeToken) {
+        // 冲突时把页面里的编辑移入独立草稿，同时展示磁盘新版。
+        const oldId = sc.id;
+        const seq = getEditSeq(oldId);
+        cancelScriptSaveTimer(oldId);
+        sc.id = NS.Storage.uid();
+        sc.title += '（修复前编辑）';
+        if (state.activeId === oldId) state.activeId = sc.id;
+        state.dirtyIds.delete(oldId);
+        state.unpersistedIds.delete(oldId);
+        state.dirtyIds.add(sc.id);
+        state.detachedDraftIds.add(sc.id);
+        state.unsavedDraftIds.add(sc.id);
+        if (persistDetachedDraftNow(sc).ok) cleanupSavedCheckpoint(oldId, seq);
+      } else {
+        scheduleScriptSave(sc);
       }
-    });
-
-    const active = getActiveScript();
-    if (active) {
-      state.activeId = active.id;
-      state.editorScriptId = active.id;
-      state.editorBaseRev = active.rev;
-      state.editorWriteToken = active.writeToken || '';
-      NS.Storage.setActiveId(active.id);
     }
-
+    const held = new Set(edited.map(sc => sc.id));
+    state.scripts = edited.concat(disk.filter(sc => !held.has(sc.id)));
+    if (!state.scripts.length) {
+      const fresh = NS.Storage.loadAll();
+      state.scripts = fresh.scripts;
+      if (fresh.status === 'write_restricted') state.scripts.forEach(sc => state.unpersistedIds.add(sc.id));
+    }
+    if (!state.scripts.some(sc => sc.id === state.activeId)) state.activeId = state.scripts[0].id;
+    loadActiveScriptIntoEditor();
     refreshHealthFlagsFromDisk();
     syncStorageMaintenanceUi();
     renderScriptList();
@@ -691,22 +788,17 @@
     const repairable = state.scripts.filter((s) => !state.detachedDraftIds.has(s.id));
     openConfirm(
       '备份原异常数据并重建索引',
-      '系统将先校验并留存原损坏数据的只读备份，再用当前页面内的 ' + repairable.length + ' 篇有效稿件重建本地索引。是否继续？',
+      '系统将先校验并留存原损坏数据的只读备份，再从本机最新有效稿件重建索引，保留待保存的编辑。是否继续？',
       async () => {
         const res = await NS.Storage.repairCorruptedIndexLocked(repairable);
         if (res.alreadyRepaired) {
-          const reloaded = NS.Storage.loadAll();
-          state.scripts = reloaded.scripts;
-          state.indexLocked = Boolean(reloaded.indexLocked);
-          finalizeIndexUnlock(state.scripts.map((s) => s.id));
-          loadActiveScriptIntoEditor();
-          setSaveStatus('saved', '已同步正常索引');
+          finalizeIndexUnlock();
           showToast('另一标签页已修复本地索引，本页已自动同步');
           return;
         }
         if (res.ok) {
           finalizeIndexUnlock(res.indexedIds);
-          setSaveStatus('saved', '已修复并保存');
+          if (!state.dirtyIds.size && !state.unpersistedIds.size) setSaveStatus('saved', '已修复并保存');
           showToast('本地索引已重建，共保存 ' + res.savedCount + ' 篇稿件');
         } else {
           showToast(formatWriteError(res.error, res));
@@ -782,7 +874,7 @@
     }
     const metaTheme = document.querySelector('meta[name="theme-color"]');
     if (metaTheme) {
-      metaTheme.setAttribute('content', isLight ? '#ffffff' : '#090b0e');
+      metaTheme.setAttribute('content', isLight ? '#EEECE6' : '#0A0B0D');
     }
     const nb = getNativeBridge();
     if (nb && typeof nb.setStatusBarTheme === 'function') {
@@ -811,12 +903,23 @@
     syncQuickBar();
   }
 
+  function syncRangeFill(el) {
+    if (!el) return;
+    const min = Number(el.min) || 0;
+    const max = Number(el.max) || 100;
+    const val = Number(el.value);
+    const pct = max > min ? Math.max(0, Math.min(100, ((val - min) / (max - min)) * 100)) : 0;
+    el.style.setProperty('--range-pct', pct.toFixed(2) + '%');
+  }
+
   function syncQuickBar() {
     const s = state.settings;
     dom.quickSpeed.value = String(s.speed);
     dom.quickSpeedVal.textContent = Number(s.speed).toFixed(1);
+    syncRangeFill(dom.quickSpeed);
     dom.quickFontSize.value = String(s.fontSize);
     dom.quickFontSizeVal.textContent = s.fontSize + 'px';
+    syncRangeFill(dom.quickFontSize);
 
     if (dom.quickStepButtons) {
       const quickBounds = { speed: [0.5, 15], fontSize: [28, 110] };
@@ -862,10 +965,138 @@
     return false;
   }
 
+  function migratePerScriptState(oldId, newId) {
+    if (!oldId || !newId || oldId === newId) return;
+    [state.dirtyIds, state.unpersistedIds, state.detachedDraftIds, state.unsavedDraftIds, state.warnedOversizeIds].forEach(
+      (setObj) => {
+        if (setObj.has(oldId)) {
+          setObj.delete(oldId);
+          setObj.add(newId);
+        }
+      }
+    );
+    [state.editSeqs, state.lastPersistedSeqs, state.recoveryFailures, state.exitDrafts].forEach((mapObj) => {
+      if (mapObj.has(oldId)) {
+        const v = mapObj.get(oldId);
+        mapObj.delete(oldId);
+        if (!mapObj.has(newId)) mapObj.set(newId, v);
+      }
+    });
+    if (state.saveTimers.has(oldId)) {
+      clearTimeout(state.saveTimers.get(oldId));
+      state.saveTimers.delete(oldId);
+    }
+    if (state.activeId === oldId) {
+      state.activeId = newId;
+      NS.Storage.setActiveId(newId);
+    }
+    if (state.editorScriptId === oldId) {
+      state.editorScriptId = newId;
+    }
+  }
+
+  function applyDeferredMigrationResult(res) {
+    if (!res) return;
+    const remap = res.idRemap;
+    const migratedList = Array.isArray(res.newlyMigratedScripts) ? res.newlyMigratedScripts : [];
+    const byId = new Map(state.scripts.map((s) => [s.id, s]));
+    const remappedKeys = remap && typeof remap === 'object' ? Object.keys(remap) : [];
+    const savedId = res.ok && res.script ? res.script.id : '';
+    let changed = false;
+
+    remappedKeys.forEach((oldId) => {
+      if (!NS.Storage.isSafeId(oldId)) return;
+      if (!Object.prototype.hasOwnProperty.call(remap, oldId)) return;
+      const newId = remap[oldId];
+      if (!NS.Storage.isSafeId(newId) || oldId === newId) return;
+      const sc = byId.get(oldId);
+      const isUnpersistedOld = state.unpersistedIds.has(oldId) && !state.detachedDraftIds.has(oldId);
+      if (sc && (isUnpersistedOld || oldId === res.migratedFromId)) {
+        sc.id = newId;
+        migratePerScriptState(oldId, newId);
+        byId.delete(oldId);
+        byId.set(newId, sc);
+        changed = true;
+      }
+    });
+
+    if (migratedList.length > 0) {
+      migratedList.forEach((diskSc) => {
+        if (!diskSc || !NS.Storage.isSafeId(diskSc.id)) return;
+        const existingLocal = byId.get(diskSc.id);
+        if (!existingLocal) {
+          state.scripts.push(diskSc);
+          byId.set(diskSc.id, diskSc);
+          changed = true;
+        } else if (!state.dirtyIds.has(diskSc.id) && !state.unpersistedIds.has(diskSc.id)) {
+          Object.assign(existingLocal, diskSc);
+          changed = true;
+        } else if (state.unpersistedIds.has(diskSc.id) && (!res.ok || (savedId && diskSc.id !== savedId))) {
+          // 迁移已在磁盘建立该新键但当前稿尚有待落盘编辑：同步磁盘基准 rev/writeToken，并取消未入索引标记
+          existingLocal.rev = diskSc.rev;
+          existingLocal.writeToken = diskSc.writeToken;
+          if (diskSc.id === state.editorScriptId) {
+            state.editorBaseRev = diskSc.rev;
+            state.editorWriteToken = diskSc.writeToken;
+          }
+          state.unpersistedIds.delete(diskSc.id);
+          changed = true;
+        }
+      });
+    }
+    if (changed) {
+      renderScriptList();
+    }
+  }
+
   function persistDetachedDraftNow(script) {
     if (!script) return { ok: false, error: 'invalid_script' };
+    if (script.draftPersisted && !state.unsavedDraftIds.has(script.id)) return { ok: true };
     const snapSeq = getEditSeq(script.id);
-    const res = NS.Storage.saveDetachedDraft(script);
+    let res = NS.Storage.saveDetachedDraft(script);
+    if (res.conflict) {
+      // 另一标签页已修改或删除原草稿：立即把当前草稿对象迁移到全新冲突副本 ID，避免后续重复新建副本与状态卡死
+      const oldId = script.id;
+      const newId = NS.Storage.uid();
+      const baseTitle = script.title || '未命名提词稿';
+      const newTitle = baseTitle.endsWith('（冲突副本）') ? baseTitle : baseTitle + '（冲突副本）';
+      const copy = {
+        ...script,
+        id: newId,
+        draftPersisted: false,
+        writeToken: '',
+        title: newTitle
+      };
+      res = NS.Storage.saveDetachedDraft(copy);
+      if (res.ok) {
+        migratePerScriptState(oldId, newId);
+        state.exitDrafts.delete(newId);
+        state.recoveryFailures.delete(newId);
+        script.id = newId;
+        script.title = newTitle;
+        script.writeToken = copy.writeToken;
+        script.draftPersisted = true;
+        if (getEditSeq(newId) === snapSeq) {
+          state.unsavedDraftIds.delete(newId);
+        } else {
+          state.unsavedDraftIds.add(newId);
+        }
+        if (state.activeId === newId && dom.titleInput) {
+          dom.titleInput.value = newTitle;
+        }
+        renderScriptList();
+        syncDetachedDraftBanner();
+        setSaveStatus('error', '已转存为冲突副本');
+        showToast('独立草稿已在另一页面变化，本页输入已转存为冲突副本');
+        return Object.assign({}, res, { conflictMigrated: true, oldId: oldId, newId: newId });
+      }
+      state.unsavedDraftIds.add(oldId);
+      recordCheckpointResult(oldId, res);
+      if (oldId === state.activeId) {
+        setSaveStatus('error', res.error === 'content_too_large' ? '超出 50 万字上限' : '草稿仅内存');
+      }
+      return res;
+    }
     if (res.ok && getEditSeq(script.id) === snapSeq) {
       state.unsavedDraftIds.delete(script.id);
       cleanupSavedCheckpoint(script.id, snapSeq);
@@ -885,9 +1116,33 @@
     state.unsavedDraftIds.add(targetId);
     const timer = setTimeout(() => {
       state.saveTimers.delete(targetId);
-      if (state.detachedDraftIds.has(targetId)) {
-        persistDetachedDraftNow(script);
-      }
+      if (!state.detachedDraftIds.has(script.id) || !state.scripts.includes(script)) return;
+      NS.Storage.withStoreLock(() => {
+        if (state.detachedDraftIds.has(script.id) && state.scripts.includes(script)) {
+          return persistDetachedDraftNow(script);
+        }
+        return { ok: true };
+      }).then(
+        (lockRes) => {
+          if (!lockRes || !lockRes.ok) {
+            state.unsavedDraftIds.add(script.id);
+            recordCheckpointResult(script.id, lockRes || { ok: false, error: 'lock_timeout' });
+            if (script.id === state.activeId) {
+              setSaveStatus('error', '草稿待重试（请导出）');
+            }
+            if (lockRes && (lockRes.error === 'lock_timeout' || lockRes.error === 'lock_unavailable')) {
+              showToast(formatWriteError(lockRes.error, lockRes));
+            }
+          }
+        },
+        () => {
+          state.unsavedDraftIds.add(script.id);
+          recordCheckpointResult(script.id, { ok: false, error: 'lock_timeout' });
+          if (script.id === state.activeId) {
+            setSaveStatus('error', '草稿待重试（请导出）');
+          }
+        }
+      );
     }, 280);
     state.saveTimers.set(targetId, timer);
   }
@@ -927,22 +1182,32 @@
     try {
       const oldId = localScript.id;
       cancelScriptSaveTimer(oldId);
-      const startSeq = getEditSeq(oldId);
-      const newCopy = NS.Storage.createScript({
-        title: localScript.title || '未命名提词稿',
-        content: localScript.content,
-        pinned: localScript.pinned
+      let snapSeq = getEditSeq(oldId);
+      const res = await NS.Storage.withStoreLock(() => {
+        // 在互斥锁内即时读取最新编辑内容并冻结 snapSeq，保证等锁期间的新输入直接随新稿落盘，绝不在未保存时先删草稿
+        snapSeq = getEditSeq(oldId);
+        const newCopy = NS.Storage.createScript({
+          title: localScript.title || '未命名提词稿',
+          content: localScript.content,
+          pinned: localScript.pinned
+        });
+        return NS.Storage.saveScriptItem(newCopy, { force: true, keepRev: true });
       });
-      const res = await NS.Storage.saveScriptItemLocked(newCopy, { force: true, keepRev: true });
       if (res.ok) {
-        const rmDraftRes = removeDraftCopies(oldId);
         const savedScript = res.script;
-        const editedDuringSave = getEditSeq(oldId) !== startSeq;
-        // 若另存等待期间用户继续输入了新内容，无缝延续到新稿件并立即触发补存，绝不丢失击键
+        const editedDuringSave = getEditSeq(oldId) !== snapSeq;
         if (editedDuringSave) {
           savedScript.title = localScript.title;
           savedScript.content = localScript.content;
           savedScript.updatedAt = Date.now();
+        }
+
+        // 若等锁后微任务阶段又产生新输入，仅先建立新保护，不提前删除唯一草稿副本
+        let rmDraftRes = { ok: true };
+        if (editedDuringSave) {
+          checkpointScript(localScript);
+        } else {
+          rmDraftRes = removeDraftCopies(oldId, snapSeq);
         }
 
         const idx = state.scripts.findIndex((s) => s.id === oldId);
@@ -954,6 +1219,7 @@
           state.unpersistedIds.delete(oldId);
           state.detachedDraftIds.delete(oldId);
           state.unsavedDraftIds.delete(oldId);
+          state.recoveryFailures.delete(oldId);
           state.editSeqs.delete(oldId);
           state.lastPersistedSeqs.delete(oldId);
         } else {
@@ -997,7 +1263,7 @@
           showToast('已另存为新稿件，正在同步刚输入的内容');
         } else {
           setSaveStatus('saved', '已另存为新稿件');
-          showToast('已将本地草稿另存为新稿件');
+          showToast(rmDraftRes.remoteModified ? '已另存为新稿件（另一页面更新后的原草稿已保留）' : '已将本地草稿另存为新稿件');
         }
         return { ok: true, script: savedScript, draftCleanupFailed: !rmDraftRes.ok };
       }
@@ -1029,13 +1295,14 @@
         state.unpersistedIds.delete(oldId);
         state.detachedDraftIds.delete(oldId);
         state.unsavedDraftIds.delete(oldId);
+        state.recoveryFailures.delete(oldId);
         state.editSeqs.delete(oldId);
         state.lastPersistedSeqs.delete(oldId);
         const curIdx = state.scripts.findIndex((s) => s.id === oldId);
         if (curIdx >= 0) state.scripts.splice(curIdx, 1);
         await ensureNonEmptyLibraryAfterRemoval(oldId);
         syncDetachedDraftBanner();
-        showToast('已放弃该独立草稿');
+        showToast(rmRes.remoteModified ? '另一页面已接管该草稿，已保留对方更新并从当前列表移除' : '已放弃该独立草稿');
       }
     );
   }
@@ -1098,7 +1365,7 @@
       setSaveStatus('error', state.unsavedDraftIds.has(script.id) ? '草稿仅内存' : '已暂存草稿区');
     } else if (script.content.length > NS.Storage.MAX_SCRIPT_CONTENT_LEN) {
       setSaveStatus('error', '超出 50 万字上限');
-    } else if (state.dirtyIds.has(script.id)) {
+    } else if (state.dirtyIds.has(script.id) || state.unpersistedIds.has(script.id)) {
       setSaveStatus('error', '未保存（待重试）');
     } else if (state.dirtyIds.size === 0) {
       setSaveStatus('saved', '已本地保存');
@@ -1151,8 +1418,13 @@
     cancelScriptSaveTimer(id);
     if (state.detachedDraftIds.has(id)) {
       const sc = state.scripts.find((s) => s.id === id);
-      if (sc) persistDetachedDraftNow(sc);
-      return { ok: false, detached: true };
+      const draftRes = sc ? persistDetachedDraftNow(sc) : { ok: true };
+      return {
+        ok: Boolean(draftRes && draftRes.ok),
+        detached: true,
+        conflictMigrated: Boolean(draftRes && draftRes.conflictMigrated),
+        error: draftRes && draftRes.error ? draftRes.error : undefined
+      };
     }
     // 若当前已有同稿在途保存，先等待其完成后再决定是否还需落盘新编辑
     const existingFlight = state.inFlightSaves.get(id);
@@ -1170,17 +1442,19 @@
   }
 
   async function flushAllDirtyScriptsLocked() {
-    const ids = Array.from(state.dirtyIds);
-    for (let i = 0; i < ids.length; i++) {
-      const id = ids[i];
-      if (state.detachedDraftIds.has(id)) {
-        cancelScriptSaveTimer(id);
-        const sc = state.scripts.find((s) => s.id === id);
-        if (sc) persistDetachedDraftNow(sc);
+    // 跟踪稿件对象引用而非静态 ID 快照，确保延迟迁移重映射后续待保存稿件不会漏存
+    const targets = state.scripts.filter((sc) => state.dirtyIds.has(sc.id));
+    for (let i = 0; i < targets.length; i++) {
+      const sc = targets[i];
+      const curId = sc.id;
+      if (!state.dirtyIds.has(curId)) continue;
+      if (state.detachedDraftIds.has(curId)) {
+        cancelScriptSaveTimer(curId);
+        persistDetachedDraftNow(sc);
         continue;
       }
       if (state.indexLocked) continue;
-      await flushPendingSave(id);
+      await flushPendingSave(curId);
     }
   }
 
@@ -1193,8 +1467,16 @@
   function cleanupExitDraft(id, savedSeq = Infinity) {
     const draft = state.exitDrafts.get(id);
     if (!draft || draft.seq > savedSeq) return { ok: true };
-    const result = NS.Storage.removeDetachedDraft(draft.draftId);
-    if (result.ok) state.exitDrafts.delete(id);
+    const result = NS.Storage.removeDetachedDraft(draft.draftId, draft.token);
+    if (result.ok) {
+      state.exitDrafts.delete(id);
+      return result;
+    }
+    if (result.conflict) {
+      // 该检查点已被另一标签页修改或删除，解除旧关联不再覆写或重复删除对方的副本
+      state.exitDrafts.delete(id);
+      return { ok: true, conflictBypassed: true };
+    }
     return result;
   }
 
@@ -1203,7 +1485,7 @@
     const result = cleanupExitDraft(id, seq);
     if (result.ok) return;
     const draft = state.exitDrafts.get(id);
-    if (draft.retryScheduled) return;
+    if (!draft || draft.retryScheduled) return;
     draft.cleanupPending = true;
     showToast('正文已保存，旧恢复副本清理失败，将重试');
     draft.retryScheduled = true;
@@ -1211,7 +1493,7 @@
     function retry() {
       if (state.exitDrafts.get(id) !== draft) return;
       if (cleanupExitDraft(id, seq).ok) {
-        if (!state.dirtyIds.size) setSaveStatus('saved', '已本地保存');
+        refreshActiveSaveStatus();
       } else if (++attempts < 4) {
         setTimeout(retry, 2000 * 2 ** attempts);
       } else {
@@ -1222,11 +1504,22 @@
     setTimeout(retry, 2000);
   }
 
-  function removeDraftCopies(id) {
-    const checkpoint = cleanupExitDraft(id);
+  function removeDraftCopies(id, savedSeq = Infinity) {
+    const checkpoint = cleanupExitDraft(id, savedSeq);
     if (!checkpoint.ok) return checkpoint;
-    const result = NS.Storage.removeDetachedDraft(id);
-    if (result.ok) recordCheckpointResult(id, result);
+    const draft = state.scripts.find(sc => sc.id === id);
+    if (!draft || !state.detachedDraftIds.has(id)) return { ok: true };
+    const result = NS.Storage.removeDetachedDraft(id, draft.writeToken);
+    if (result.ok) {
+      recordCheckpointResult(id, result);
+      return result;
+    }
+    if (result.conflict) {
+      // 另一标签页已接管更新磁盘上的独立草稿：保留对方新版，同时允许本页安全移除过期视图
+      state.recoveryFailures.delete(id);
+      if (id === state.activeId) syncRecoveryStatus();
+      return { ok: true, remoteModified: true };
+    }
     return result;
   }
 
@@ -1236,8 +1529,21 @@
     const previous = state.exitDrafts.get(id);
     const draftId = previous ? previous.draftId : NS.Storage.createScript().id;
     const seq = getEditSeq(id);
-    const result = NS.Storage.saveDetachedDraft({ ...script, id: draftId });
-    if (result.ok) state.exitDrafts.set(id, { draftId, seq });
+    const copy = { ...script, id: draftId, writeToken: previous ? previous.token : '', draftPersisted: !!previous };
+    let result = NS.Storage.saveDetachedDraft(copy);
+    if (result.conflict) {
+      // 原检查点被其他页面修改或清理：解除旧关联并用新恢复键保存当前输入
+      state.exitDrafts.delete(id);
+      const freshId = NS.Storage.createScript().id;
+      const freshCopy = { ...script, id: freshId, writeToken: '', draftPersisted: false };
+      result = NS.Storage.saveDetachedDraft(freshCopy);
+      if (result.ok) {
+        state.exitDrafts.set(id, { draftId: freshId, seq, token: freshCopy.writeToken });
+      }
+      recordCheckpointResult(id, result);
+      return result;
+    }
+    if (result.ok) state.exitDrafts.set(id, { draftId, seq, token: copy.writeToken });
     recordCheckpointResult(id, result);
     return result;
   }
@@ -1250,53 +1556,62 @@
     }
   }
 
-  // 原生单窗口生命周期同步刷盘。
+  // 原生单窗口生命周期同步刷盘：跟踪稿件对象引用并在重映射后追踪新 ID，确保全部待保存稿落盘才报告成功。
   function flushAllDirtyScriptsSync() {
     const failures = [];
     for (const [id, draft] of state.exitDrafts) {
       if (draft.cleanupPending) cleanupExitDraft(id, draft.seq);
     }
-    const ids = Array.from(state.dirtyIds);
-    for (let i = 0; i < ids.length; i++) {
-      const id = ids[i];
-      cancelScriptSaveTimer(id);
-      const sc = state.scripts.find((s) => s.id === id);
-      if (!sc) continue;
-      if (state.detachedDraftIds.has(id)) {
+    const targets = state.scripts.filter((sc) => state.dirtyIds.has(sc.id));
+    for (let i = 0; i < targets.length; i++) {
+      const sc = targets[i];
+      const curId = sc.id;
+      cancelScriptSaveTimer(curId);
+      if (!state.dirtyIds.has(curId)) continue;
+      if (state.detachedDraftIds.has(curId)) {
         const result = persistDetachedDraftNow(sc);
-        if (!result.ok) failures.push({ id, error: result.error });
+        if (!result.ok) failures.push({ id: sc.id, error: result.error });
         continue;
       }
-      const snapSeq = getEditSeq(id);
-      const isUnpersisted = state.unpersistedIds.has(id);
+      const snapSeq = getEditSeq(curId);
+      const isUnpersisted = state.unpersistedIds.has(curId);
       const res = state.indexLocked ? { ok: false, error: 'corrupted_index_locked' } : NS.Storage.saveScriptItem(sc, {
-        expectedRev: id === state.editorScriptId ? state.editorBaseRev : sc.rev,
-        expectedWriteToken: id === state.editorScriptId ? state.editorWriteToken : sc.writeToken,
+        expectedRev: curId === state.editorScriptId ? state.editorBaseRev : sc.rev,
+        expectedWriteToken: curId === state.editorScriptId ? state.editorWriteToken : sc.writeToken,
         requireExistsInIndex: !isUnpersisted
       });
+      if (res.migratedFromId || res.idRemap || (res.newlyMigratedScripts && res.newlyMigratedScripts.length)) {
+        applyDeferredMigrationResult(res);
+      }
+      const finalId = sc.id;
       if (res.ok) {
         sc.rev = res.script.rev;
         sc.writeToken = res.script.writeToken;
-        if (id === state.editorScriptId) {
+        if (finalId === state.editorScriptId) {
           state.editorBaseRev = res.script.rev;
           state.editorWriteToken = res.script.writeToken;
         }
-        state.lastPersistedSeqs.set(id, snapSeq);
-        if (getEditSeq(id) === snapSeq) {
-          state.dirtyIds.delete(id);
+        state.lastPersistedSeqs.set(finalId, snapSeq);
+        if (getEditSeq(finalId) === snapSeq) {
+          state.dirtyIds.delete(finalId);
         }
-        state.unpersistedIds.delete(id);
-        recordCheckpointResult(id, res);
-        cleanupSavedCheckpoint(id, snapSeq);
+        state.unpersistedIds.delete(finalId);
+        recordCheckpointResult(finalId, res);
+        cleanupSavedCheckpoint(finalId, snapSeq);
       } else {
         checkpointScript(sc);
         const error = res.error || (res.conflict ? 'conflict' : 'storage_disabled');
-        recordCheckpointResult(id, { ok: false, error });
-        failures.push({ id, error });
+        recordCheckpointResult(finalId, { ok: false, error });
+        failures.push({ id: finalId, error });
+      }
+    }
+    for (const id of state.dirtyIds) {
+      if ((!state.detachedDraftIds.has(id) || state.unsavedDraftIds.has(id)) && !failures.some((f) => f.id === id)) {
+        failures.push({ id, error: 'unflushed_dirty' });
       }
     }
     if (failures.length) setSaveStatus('error', '未保存，请重试或导出正文');
-    else if (ids.length && !state.dirtyIds.size) setSaveStatus('saved', '已本地保存');
+    else if (targets.length && !state.dirtyIds.size) setSaveStatus('saved', '已本地保存');
     return failures;
   }
 
@@ -1387,26 +1702,31 @@
         return { ok: true };
       }
 
+      if (res.migratedFromId || res.idRemap || (res.newlyMigratedScripts && res.newlyMigratedScripts.length)) {
+        applyDeferredMigrationResult(res);
+      }
+
       if (res.ok) {
+        const finalId = script.id;
         script.rev = res.script.rev;
         script.writeToken = res.script.writeToken;
-        if (targetId === state.editorScriptId) {
+        if (finalId === state.editorScriptId) {
           state.editorBaseRev = res.script.rev;
           state.editorWriteToken = res.script.writeToken;
         }
-        state.lastPersistedSeqs.set(targetId, snapSeq);
-        cleanupSavedCheckpoint(targetId, snapSeq);
-        state.unpersistedIds.delete(targetId);
-        state.detachedDraftIds.delete(targetId);
-        state.unsavedDraftIds.delete(targetId);
+        state.lastPersistedSeqs.set(finalId, snapSeq);
+        cleanupSavedCheckpoint(finalId, snapSeq);
+        state.unpersistedIds.delete(finalId);
+        state.detachedDraftIds.delete(finalId);
+        state.unsavedDraftIds.delete(finalId);
 
         // 仅当写盘期间没有产生新的本地编辑时才清除 dirtyIds，避免丢失新输入文字
-        if (getEditSeq(targetId) === snapSeq) {
-          state.recoveryFailures.delete(targetId);
-          state.dirtyIds.delete(targetId);
+        if (getEditSeq(finalId) === snapSeq) {
+          state.recoveryFailures.delete(finalId);
+          state.dirtyIds.delete(finalId);
           setSaveStatus(state.dirtyIds.size > 0 ? 'error' : 'saved', state.dirtyIds.size > 0 ? '部分未保存' : '已本地保存');
         } else {
-          state.dirtyIds.add(targetId);
+          state.dirtyIds.add(finalId);
           setSaveStatus('saving', '保存中…');
           scheduleScriptSave(script);
         }
@@ -1414,8 +1734,9 @@
         return { ok: true };
       }
 
+      const curId = script.id;
       if (res.deletedRemotely) {
-        state.detachedDraftIds.add(targetId);
+        state.detachedDraftIds.add(curId);
         persistDetachedDraftNow(script);
         syncDetachedDraftBanner();
         setSaveStatus('error', '远端已删除');
@@ -1424,13 +1745,13 @@
       }
 
       if (res.conflict && res.latest) {
-        checkpointScript(script);
+        if (!options.skipFailureCheckpoint) checkpointScript(script);
         setSaveStatus('error', '存在版本冲突');
         promptVersionConflict(script, res.latest);
         return { ok: false, conflict: true };
       }
 
-      if (state.dirtyIds.has(targetId)) checkpointScript(script);
+      if (state.dirtyIds.has(curId) && !options.skipFailureCheckpoint) checkpointScript(script);
       setSaveStatus('error', res.error === 'content_too_large' ? '超出 50 万字上限' : '保存失败');
       showToast(formatWriteError(res.error, res));
       return { ok: false, error: res.error };
@@ -1459,13 +1780,24 @@
       },
       () => {
         state.conflictPromptOpen = false;
+        // 先检查磁盘上的正式稿件是否仍然存在；若已在另一页删除，绝不删除本地恢复副本，改走删除恢复流程
+        const fresh = NS.Storage.readScriptById(localScript.id);
+        if (!fresh) {
+          state.dirtyIds.add(localScript.id);
+          state.detachedDraftIds.add(localScript.id);
+          state.unsavedDraftIds.add(localScript.id);
+          persistDetachedDraftNow(localScript);
+          syncDetachedDraftBanner();
+          setSaveStatus('error', '远端已删除');
+          promptRemoteDeletionRecovery(localScript);
+          return;
+        }
         const cleanup = cleanupExitDraft(localScript.id);
         if (!cleanup.ok) {
           showToast('本地恢复草稿清理失败，编辑内容已保留，请重试');
           return;
         }
         recordCheckpointResult(localScript.id, cleanup);
-        const fresh = NS.Storage.readScriptById(localScript.id) || latestScript;
         Object.assign(localScript, fresh);
         state.dirtyIds.delete(localScript.id);
         state.unpersistedIds.delete(localScript.id);
@@ -1514,10 +1846,20 @@
       const preserved = state.scripts.filter(
         (s) => state.dirtyIds.has(s.id) || state.unpersistedIds.has(s.id) || state.detachedDraftIds.has(s.id)
       );
-      preserved.forEach((s) => state.detachedDraftIds.add(s.id));
+      preserved.forEach((s) => {
+        state.detachedDraftIds.add(s.id);
+        // 清空事件后重置落盘标志，确保受保护草稿真实重新写回被清空的存储
+        s.draftPersisted = false;
+        s.writeToken = '';
+        state.unsavedDraftIds.add(s.id);
+      });
       const reloaded = NS.Storage.loadAll();
       // loadAll 播种完成后立刻把受保护草稿写入独立草稿区，确保刷新不丢且横幅立即可见
-      preserved.forEach((s) => persistDetachedDraftNow(s));
+      let allDraftsSaved = true;
+      preserved.forEach((s) => {
+        const wr = persistDetachedDraftNow(s);
+        if (!wr.ok) allDraftsSaved = false;
+      });
       const ids = new Set(preserved.map((s) => s.id));
       state.scripts = preserved.concat(reloaded.scripts.filter((s) => !ids.has(s.id)));
       state.indexLocked = Boolean(reloaded.indexLocked);
@@ -1529,12 +1871,13 @@
         loadActiveScriptIntoEditor();
       } else {
         syncDetachedDraftBanner();
-        const active = getActiveScript();
-        if (active && state.detachedDraftIds.has(active.id)) {
-          setSaveStatus('error', state.unsavedDraftIds.has(active.id) ? '草稿仅内存' : '已暂存草稿区');
-        }
+        refreshActiveSaveStatus();
       }
-      showToast('检测到其他标签页清空了本地存储，已刷新列表并保护未保存草稿');
+      showToast(
+        allDraftsSaved
+          ? '检测到其他标签页清空了本地存储，已刷新列表并保护未保存草稿'
+          : '检测到其他标签页清空了本地存储，部分草稿仅保存在内存，请尽快导出'
+      );
       return;
     }
 
@@ -1581,8 +1924,8 @@
           if (fresh) {
             if (
               id === state.activeId &&
-              (fresh.rev > state.editorBaseRev ||
-                (fresh.rev === state.editorBaseRev && fresh.writeToken && fresh.writeToken !== state.editorWriteToken))
+              (fresh.rev !== state.editorBaseRev ||
+                (fresh.rev === state.editorBaseRev && fresh.writeToken !== state.editorWriteToken))
             ) {
               activeUpdatedFromDisk = true;
             }
@@ -1644,8 +1987,8 @@
         const local = state.scripts[idx];
         if (!local) return;
         const isNewer =
-          latest.rev > state.editorBaseRev ||
-          (latest.rev === state.editorBaseRev && latest.writeToken && latest.writeToken !== state.editorWriteToken);
+          latest.rev !== state.editorBaseRev ||
+          (latest.rev === state.editorBaseRev && latest.writeToken !== state.editorWriteToken);
         if (!isNewer) return;
 
         if (!state.dirtyIds.has(changedId)) {
@@ -1667,8 +2010,18 @@
     }
   }
 
+  const cardStats = new WeakMap();
+  function statsFor(script) {
+    const previous = cardStats.get(script);
+    if (previous && previous.content === script.content) return previous.stats;
+    const stats = NS.Parser.analyzeScript(script.content);
+    cardStats.set(script, { content: script.content, stats });
+    return stats;
+  }
+
   function updateEditorStats(content) {
-    const stats = NS.Parser.analyzeScript(content);
+    const active = getActiveScript();
+    const stats = active && active.content === content ? statsFor(active) : NS.Parser.analyzeScript(content);
     dom.statChars.textContent = stats.totalChars + ' 字';
     dom.statDuration.textContent = '预计 ' + NS.Parser.formatDurationShort(stats.estimatedSeconds);
     dom.statChapters.textContent = stats.chapterCount + ' 章节';
@@ -1715,7 +2068,7 @@
       return;
     }
 
-    const stats = NS.Parser.analyzeScript(script.content);
+    const stats = statsFor(script);
     const titleEl = targetCard.querySelector('.script-card-title');
     const excerptEl = targetCard.querySelector('.script-card-excerpt');
     const metaCountsEl = targetCard.querySelector('.script-meta-counts');
@@ -1763,16 +2116,22 @@
       card.setAttribute('aria-current', item.id === state.activeId ? 'true' : 'false');
       card.dataset.scriptId = item.id;
 
-      const stats = NS.Parser.analyzeScript(item.content);
+      const stats = statsFor(item);
       const excerpt = buildCardExcerpt(item.content);
+
+      const pinSvg = item.pinned
+        ? '<svg viewBox="0 0 24 24" width="13" height="13" fill="currentColor" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"></polygon></svg>'
+        : '<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"></polygon></svg>';
+      const dupSvg = '<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path></svg>';
+      const delSvg = '<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"></line><line x1="6" y1="6" x2="18" y2="18"></line></svg>';
 
       card.innerHTML =
         '<div class="script-card-top">' +
           '<div class="script-card-title">' + NS.Parser.escapeHtml(item.title || '未命名提词稿') + '</div>' +
           '<div class="script-card-actions">' +
-            '<button class="card-mini-btn ' + (item.pinned ? 'pinned' : '') + '" data-card-action="pin" title="' + (item.pinned ? '取消置顶' : '置顶稿件') + '" aria-label="' + (item.pinned ? '取消置顶' : '置顶稿件') + '">' + (item.pinned ? '★' : '☆') + '</button>' +
-            '<button class="card-mini-btn" data-card-action="dup" title="复制副本" aria-label="复制副本">⧉</button>' +
-            '<button class="card-mini-btn delete" data-card-action="del" title="删除稿件" aria-label="删除稿件">✕</button>' +
+            '<button class="card-mini-btn ' + (item.pinned ? 'pinned' : '') + '" data-card-action="pin" title="' + (item.pinned ? '取消置顶' : '置顶稿件') + '" aria-label="' + (item.pinned ? '取消置顶' : '置顶稿件') + '">' + pinSvg + '</button>' +
+            '<button class="card-mini-btn" data-card-action="dup" title="复制副本" aria-label="复制副本">' + dupSvg + '</button>' +
+            '<button class="card-mini-btn delete" data-card-action="del" title="删除稿件" aria-label="删除稿件">' + delSvg + '</button>' +
           '</div>' +
         '</div>' +
         '<div class="script-card-excerpt">' + NS.Parser.escapeHtml(excerpt || '暂无正文内容') + '</div>' +
@@ -1868,13 +2227,30 @@
         const f = await flushPendingSave(id);
         if (!f.ok) return;
       }
-      const res = await NS.Storage.togglePinByIdLocked(id);
+      const pinSeq = getEditSeq(id);
+      const res = await NS.Storage.togglePinByIdLocked(id, { rev: target.rev, writeToken: target.writeToken });
+      const current = state.scripts.find(s => s.id === id);
+      if (!current || state.detachedDraftIds.has(id)) return;
+      if (res.conflict) return showToast('稿件已更新，请同步后重新置顶');
       if (res.ok) {
-        Object.assign(target, res.script);
-        if (id === state.activeId) loadActiveScriptIntoEditor();
+        if (current.rev > res.script.rev) return;
+        current.pinned = res.script.pinned;
+        current.rev = res.script.rev;
+        current.writeToken = res.script.writeToken;
+        if (id === state.editorScriptId) {
+          state.editorBaseRev = current.rev;
+          state.editorWriteToken = current.writeToken;
+        }
         renderScriptList();
-        showToast(target.pinned ? '已置顶稿件' : '已取消置顶');
+        showToast(current.pinned ? '已置顶稿件' : '已取消置顶');
       } else if (res.deletedRemotely) {
+        if (getEditSeq(id) !== pinSeq || state.dirtyIds.has(id)) {
+          state.detachedDraftIds.add(id);
+          state.unsavedDraftIds.add(id);
+          persistDetachedDraftNow(current);
+          syncDetachedDraftBanner();
+          return;
+        }
         const curIdx = state.scripts.findIndex((s) => s.id === id);
         if (curIdx >= 0) state.scripts.splice(curIdx, 1);
         state.dirtyIds.delete(id);
@@ -1893,7 +2269,18 @@
       if (!created.conflict && created.saved) showToast('已复制稿件副本');
     } else if (action === 'del') {
       const targetId = target.id;
-      const targetTitle = target.title || '未命名提词稿';
+      // 打开确认框前先暂停挂起的防抖保存并等待在途写盘完成，防止单页内触发虚假版本冲突
+      cancelScriptSaveTimer(targetId);
+      const pendingDelFlight = state.inFlightSaves.get(targetId);
+      if (pendingDelFlight) {
+        await pendingDelFlight.catch(() => {});
+      }
+      const liveIdx = state.scripts.findIndex((s) => s.id === targetId);
+      if (liveIdx < 0) return;
+      const liveTarget = state.scripts[liveIdx];
+      const expected = { rev: liveTarget.rev, writeToken: liveTarget.writeToken };
+      const deleteSeq = getEditSeq(targetId);
+      const targetTitle = liveTarget.title || '未命名提词稿';
       openConfirm(
         '删除提词稿',
         '确定要删除「' + targetTitle + '」吗？此操作无法撤销。',
@@ -1901,24 +2288,46 @@
           const curIdx = state.scripts.findIndex((s) => s.id === targetId);
           if (curIdx < 0) return;
 
+          function restorePendingSaveAfterDeleteAbort() {
+            const liveSc = state.scripts.find((s) => s.id === targetId);
+            if (liveSc && state.dirtyIds.has(targetId)) {
+              checkpointScript(liveSc);
+              if (state.detachedDraftIds.has(targetId)) scheduleDetachedDraftSave(liveSc);
+              else scheduleScriptSave(liveSc);
+            }
+            refreshActiveSaveStatus();
+          }
+
+          if (getEditSeq(targetId) !== deleteSeq || state.scripts[curIdx].writeToken !== expected.writeToken) {
+            restorePendingSaveAfterDeleteAbort();
+            return showToast('稿件已更新，请重新确认删除');
+          }
           const wasDetached = state.detachedDraftIds.has(targetId);
           const skipDiskDelete = state.unpersistedIds.has(targetId) || wasDetached;
           if (!skipDiskDelete) {
             if (state.indexLocked) {
-              if (state.dirtyIds.has(targetId)) checkpointScript(target);
+              restorePendingSaveAfterDeleteAbort();
               showToast(formatWriteError('corrupted_index_locked'));
               return;
             }
-            const delRes = await NS.Storage.deleteScriptByIdLocked(targetId);
+            const delRes = await NS.Storage.withStoreLock(() => {
+              if (getEditSeq(targetId) !== deleteSeq) return { conflict: true };
+              return NS.Storage.deleteScriptById(targetId, expected);
+            });
+            if (delRes.conflict) {
+              restorePendingSaveAfterDeleteAbort();
+              return showToast('稿件已更新，请重新确认删除');
+            }
             if (!delRes.ok) {
-              if (state.dirtyIds.has(targetId)) checkpointScript(target);
+              restorePendingSaveAfterDeleteAbort();
               showToast(formatWriteError(delRes.error));
               return;
             }
           }
-          // 无论通过侧边栏「✕」还是顶部横幅删除，都强校验独立草稿区删除结果，失败则保留条目并提示重试
+          // 无论通过侧边栏「✕」还是顶部横幅删除，都强校验独立草稿区删除结果，失败则保留条目并恢复待保存状态
           const rmDraftRes = removeDraftCopies(targetId);
           if (!rmDraftRes.ok) {
+            restorePendingSaveAfterDeleteAbort();
             showToast('删除独立草稿失败，请重试：' + formatWriteError(rmDraftRes.error));
             return;
           }
@@ -1927,6 +2336,7 @@
           state.unpersistedIds.delete(targetId);
           state.detachedDraftIds.delete(targetId);
           state.unsavedDraftIds.delete(targetId);
+          state.recoveryFailures.delete(targetId);
           state.editSeqs.delete(targetId);
           state.lastPersistedSeqs.delete(targetId);
           cancelScriptSaveTimer(targetId);
@@ -1934,8 +2344,15 @@
 
           const fbOk = await ensureNonEmptyLibraryAfterRemoval(targetId);
           syncDetachedDraftBanner();
-          if (fbOk) showToast(wasDetached ? '已彻底删除该独立草稿' : '已删除稿件');
+          if (fbOk) showToast(wasDetached ? (rmDraftRes.remoteModified ? '另一页面已接管该草稿，已保留对方更新并从当前列表移除' : '已彻底删除该独立草稿') : '已删除稿件');
           else showToast('已删除原稿，但补建空白稿未能持久化到存储');
+        },
+        () => {
+          const sc = state.scripts.find((s) => s.id === targetId);
+          if (sc && state.dirtyIds.has(targetId)) {
+            if (state.detachedDraftIds.has(targetId)) scheduleDetachedDraftSave(sc);
+            else scheduleScriptSave(sc);
+          }
         }
       );
     }
@@ -1949,7 +2366,10 @@
     const val = ta.value;
     const selected = val.slice(start, end);
 
-    if (action === 'highlight') {
+    if (selected.includes('\n') && (action === 'highlight' || action === 'cue')) {
+      const marked = selected.replace(/[^\n]+/g, line => action === 'highlight' ? '==' + line + '==' : '((' + line + '))');
+      replaceSelection(ta, marked, start, start + marked.length);
+    } else if (action === 'highlight') {
       const inner = selected || '重点词汇';
       replaceSelection(ta, '==' + inner + '==', start + 2, start + 2 + inner.length);
     } else if (action === 'chapter') {
@@ -2004,21 +2424,55 @@
           state.dirtyIds.add(capturedId);
 
           if (state.detachedDraftIds.has(capturedId)) {
-            persistDetachedDraftNow(sc);
-            if (state.activeId === capturedId && getEditSeq(capturedId) === clearSeq) {
+            state.unsavedDraftIds.add(capturedId);
+            const draftRes = persistDetachedDraftNow(sc);
+            const finalId = sc.id;
+            if (!draftRes.ok) {
+              if (getEditSeq(finalId) !== clearSeq) {
+                if (state.detachedDraftIds.has(finalId)) scheduleDetachedDraftSave(sc);
+                return;
+              }
+              sc.content = prevContent;
+              sc.updatedAt = prevUpdatedAt;
+              if (wasDirty) state.dirtyIds.add(finalId);
+              else state.dirtyIds.delete(finalId);
+              if (state.activeId === finalId) {
+                if (dom.titleInput) dom.titleInput.value = sc.title || '';
+                dom.contentInput.value = prevContent;
+                updateEditorStats(prevContent);
+              }
+              updateActiveCardDom(sc, { reorder: false });
+              refreshActiveSaveStatus();
+              showToast(formatWriteError(draftRes.error, draftRes));
+              return;
+            }
+            if (getEditSeq(finalId) === clearSeq) {
+              state.unsavedDraftIds.delete(finalId);
+              cleanupSavedCheckpoint(finalId, clearSeq);
+            }
+            if (state.activeId === finalId && getEditSeq(finalId) === clearSeq) {
+              if (dom.titleInput) dom.titleInput.value = sc.title || '';
               dom.contentInput.value = '';
               updateEditorStats('');
+              syncDetachedDraftBanner();
               dom.contentInput.focus();
             }
             updateActiveCardDom(sc, { reorder: false });
-            showToast('已清空草稿正文');
+            if (draftRes.conflictMigrated) {
+              setSaveStatus('error', '已转存为空白冲突副本');
+              showToast('独立草稿已在另一页面更新，已将清空结果保存为冲突副本');
+            } else {
+              refreshActiveSaveStatus();
+              showToast('已清空草稿正文');
+            }
             return;
           }
 
           const res = await persistScript(sc, {
             expectedRev: capturedRev,
             expectedWriteToken: capturedToken,
-            force: false
+            force: false,
+            skipFailureCheckpoint: true
           });
 
           if (res.ok) {
@@ -2034,22 +2488,32 @@
               updateEditorStats('');
             }
           } else {
-            // 完整回滚原正文、原时间戳及原有待保存标记（无论当前是否已切换其他稿件）
+            if (getEditSeq(capturedId) !== clearSeq) {
+              if (state.dirtyIds.has(capturedId)) {
+                checkpointScript(sc);
+                scheduleScriptSave(sc);
+              }
+              return;
+            }
+            // 先完整回滚原正文、原时间戳及原有待保存标记，绝不把空白写入既有非空恢复副本或为干净稿件生成空副本
             sc.content = prevContent;
             sc.updatedAt = prevUpdatedAt;
             if (wasDirty) {
               state.dirtyIds.add(capturedId);
               if (!state.detachedDraftIds.has(capturedId)) {
+                checkpointScript(sc);
                 scheduleScriptSave(sc);
               }
             } else {
               state.dirtyIds.delete(capturedId);
+              state.recoveryFailures.delete(capturedId);
             }
             if (state.activeId === capturedId && getEditSeq(capturedId) === clearSeq) {
               dom.contentInput.value = prevContent;
               updateEditorStats(prevContent);
             }
             updateActiveCardDom(sc, { reorder: false });
+            refreshActiveSaveStatus();
           }
         },
         () => {
@@ -2204,7 +2668,22 @@
     else showToast('自动复制受限，请在编辑框内全选手动复制');
   }
 
-  function openPasteModal(res) {
+  function pasteTarget() {
+    const current = getActiveScript();
+    return current && JSON.stringify([current.id, current.rev, current.writeToken, getEditSeq(current.id),
+      state.detachedDraftIds.has(current.id)]);
+  }
+
+  async function openPasteModal(res) {
+    const activeBeforeModal = getActiveScript();
+    if (activeBeforeModal) {
+      cancelScriptSaveTimer(activeBeforeModal.id);
+      const inflight = state.inFlightSaves.get(activeBeforeModal.id);
+      if (inflight) {
+        await inflight.catch(() => {});
+      }
+    }
+    state.pasteTarget = pasteTarget();
     dom.pasteTextarea.value = '';
     if (res.ok && res.text && res.text.trim()) {
       dom.pasteTextarea.value = res.text;
@@ -2230,7 +2709,7 @@
       if (isNarrowScreen()) setSidebarCollapsed(true);
       if (created.saved) showToast('已从剪贴板新建提词稿');
     } else {
-      openPasteModal(res);
+      await openPasteModal(res);
     }
   }
 
@@ -2261,6 +2740,13 @@
     const sc = getActiveScript();
     if (!sc) return;
 
+    const latest = NS.Storage.readScriptById(sc.id);
+    const persisted = !state.detachedDraftIds.has(sc.id) && !state.unpersistedIds.has(sc.id);
+    if (state.pasteTarget !== pasteTarget() ||
+        (persisted && (!latest || latest.rev !== sc.rev || latest.writeToken !== sc.writeToken))) {
+      dom.pasteModalHint.textContent = '目标稿件已变更，粘贴文字已保留。请另存为新稿或重新选择目标。';
+      return;
+    }
     if (mode === 'replace') {
       dom.contentInput.value = cleaned;
       if (!dom.titleInput.value.trim() || dom.titleInput.value === '未命名提词稿') {
@@ -2269,6 +2755,12 @@
       onEditorChanged();
       const flushRes = await flushPendingSave(sc.id);
       if (flushRes.conflict || flushRes.deletedRemotely || state.conflictPromptOpen) return;
+      if (flushRes.detached && !flushRes.ok) {
+        const errText = formatWriteError(flushRes.error, flushRes);
+        dom.pasteModalHint.textContent = '正文已更新但草稿仅存在内存（' + errText + '），请清理空间后重试或先导出保存。';
+        showToast('暂存草稿失败，内容仅保存在内存：' + errText);
+        return;
+      }
       if (flushRes.detached) showToast('已更新当前独立草稿，请点击顶部「另存为新稿件」保存至正式列表');
       else if (flushRes.ok) showToast('已替换当前稿件正文');
     } else if (mode === 'append') {
@@ -2282,6 +2774,12 @@
       onEditorChanged();
       const flushRes = await flushPendingSave(sc.id);
       if (flushRes.conflict || flushRes.deletedRemotely || state.conflictPromptOpen) return;
+      if (flushRes.detached && !flushRes.ok) {
+        const errText = formatWriteError(flushRes.error, flushRes);
+        dom.pasteModalHint.textContent = '正文已追加但草稿仅存在内存（' + errText + '），请清理空间后重试或先导出保存。';
+        showToast('暂存草稿失败，内容仅保存在内存：' + errText);
+        return;
+      }
       if (flushRes.detached) showToast('已追加至当前独立草稿，请点击顶部「另存为新稿件」保存至正式列表');
       else if (flushRes.ok) showToast('已追加到当前稿件末尾');
     }
@@ -2480,12 +2978,39 @@
               finalizeIndexUnlock(rep.ok ? rep.indexedIds : repairable.map((s) => s.id));
             }
 
-            const bulkRes = await NS.Storage.saveScriptsBulkLocked(parsed.scripts, { skipExistingIds: true });
+            const bulkRes = await NS.Storage.withStoreLock(() => {
+              const protectedIds = new Set(NS.Storage.loadDetachedDrafts().map(d => d.id));
+              for (const id of state.dirtyIds) protectedIds.add(id);
+              for (const id of state.unpersistedIds) protectedIds.add(id);
+              for (const sc of parsed.scripts) {
+                if (protectedIds.has(sc.id) && !NS.Storage.readScriptById(sc.id)) {
+                  sc.id = NS.Storage.uid();
+                  sc.title += '（备份）';
+                }
+              }
+              return NS.Storage.saveScriptsBulk(parsed.scripts, { skipExistingIds: true });
+            });
+            if (bulkRes && (bulkRes.migratedFromId || bulkRes.idRemap || (bulkRes.newlyMigratedScripts && bulkRes.newlyMigratedScripts.length))) {
+              applyDeferredMigrationResult(bulkRes);
+            }
             const indexedIds = new Set(bulkRes.indexedIds || []);
             const repairedIds = new Set(bulkRes.repairedIds || []);
+            const orphanRecoveredSet = new Set(bulkRes.recoveredOrphanIds || []);
+            const preservedRescueScripts = Array.isArray(bulkRes.preservedRescueScripts) ? bulkRes.preservedRescueScripts : [];
+            const rollbackFailedItems = Array.isArray(bulkRes.rollbackFailedItems) ? bulkRes.rollbackFailedItems : [];
             const localMap = new Map(state.scripts.map((s) => [s.id, s]));
             let importedCount = 0;
             let repairedCount = 0;
+            let orphanRecoveredCount = 0;
+
+            const rescScripts = Array.isArray(bulkRes.rescuedScripts) ? bulkRes.rescuedScripts : [];
+            rescScripts.concat(preservedRescueScripts).forEach((resc) => {
+              if (!resc || !resc.id) return;
+              if (!localMap.has(resc.id)) {
+                state.scripts.push(resc);
+                localMap.set(resc.id, resc);
+              }
+            });
 
             parsed.scripts.forEach((sc) => {
               if (indexedIds.has(sc.id)) {
@@ -2494,7 +3019,11 @@
                   state.scripts.push(fresh);
                   localMap.set(sc.id, fresh);
                 }
-                importedCount += 1;
+                if (orphanRecoveredSet.has(sc.id)) {
+                  orphanRecoveredCount += 1;
+                } else {
+                  importedCount += 1;
+                }
               } else if (repairedIds.has(sc.id)) {
                 const fresh = NS.Storage.readScriptById(sc.id) || sc;
                 if (!localMap.has(sc.id)) {
@@ -2519,10 +3048,32 @@
             refreshHealthFlagsFromDisk();
             syncStorageMaintenanceUi();
             renderScriptList();
+            refreshActiveSaveStatus();
+
+            const activeAfterRestore = getActiveScript();
+            const activeHasPendingOrError = Boolean(
+              state.indexLocked ||
+              (activeAfterRestore &&
+                (activeAfterRestore.content.length > NS.Storage.MAX_SCRIPT_CONTENT_LEN ||
+                  state.recoveryFailures.has(activeAfterRestore.id) ||
+                  state.dirtyIds.has(activeAfterRestore.id) ||
+                  state.unpersistedIds.has(activeAfterRestore.id) ||
+                  state.detachedDraftIds.has(activeAfterRestore.id)))
+            );
 
             if (!bulkRes.ok) {
               setSaveStatus('error', '恢复未完全写入');
-              if (bulkRes.error === 'lock_timeout' || bulkRes.error === 'lock_unavailable') {
+              if (bulkRes.rollbackIncomplete || preservedRescueScripts.length > 0) {
+                const failedLabel = rollbackFailedItems.slice(0, 3).map((it) => '「' + (it.title || it.id) + '」').join('、');
+                const rescueHint = preservedRescueScripts.length > 0
+                  ? '；已保留 ' + preservedRescueScripts.length + ' 份抢救原稿并加入列表，可在存储恢复后找回或立即导出'
+                  : '';
+                showToast(
+                  '恢复中断且回滚不完整' +
+                  (failedLabel ? '（受影响：' + failedLabel + '）' : '') +
+                  rescueHint
+                );
+              } else if (bulkRes.error === 'lock_timeout' || bulkRes.error === 'lock_unavailable') {
                 showToast(formatWriteError(bulkRes.error, bulkRes));
               } else {
                 showToast('存储受限或已满：实际仅新增 ' + importedCount + ' 篇、修复 ' + repairedCount + ' 篇');
@@ -2530,10 +3081,12 @@
             } else if (!settingsOk) {
               showToast('已新增 ' + importedCount + ' 篇、修复 ' + repairedCount + ' 篇，但偏好设置写入失败');
             } else {
-              setSaveStatus('saved', '已本地保存');
               const parts = ['新增 ' + importedCount + ' 篇'];
               if (repairedCount > 0) parts.push('修复损坏 ' + repairedCount + ' 篇');
+              if (orphanRecoveredCount > 0) parts.push('并入本地未索引稿 ' + orphanRecoveredCount + ' 篇');
+              if (rescScripts.length > 0) parts.push('抢救原错配稿 ' + rescScripts.length + ' 篇');
               if (bulkRes.skippedCount > 0) parts.push('跳过同 ID ' + bulkRes.skippedCount + ' 篇');
+              if (activeHasPendingOrError) parts.push('当前文稿仍有未保存或受限修改');
               showToast('恢复完成：' + parts.join('，'));
             }
           }
@@ -2686,7 +3239,16 @@
     el.hidden = true;
 
     let cancelCb = null;
-    if (el === dom.pasteModal) nextPaste = null;
+    if (el === dom.pasteModal) {
+      nextPaste = null;
+      if (asCancel) {
+        const activePasteSc = getActiveScript();
+        if (activePasteSc && state.dirtyIds.has(activePasteSc.id) && !state.saveTimers.has(activePasteSc.id)) {
+          if (state.detachedDraftIds.has(activePasteSc.id)) scheduleDetachedDraftSave(activePasteSc);
+          else scheduleScriptSave(activePasteSc);
+        }
+      }
+    }
     if (el === dom.confirmModal) {
       cancelCb = asCancel ? state.confirmCancelCallback : null;
       state.confirmCallback = null;

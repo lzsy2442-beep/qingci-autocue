@@ -111,7 +111,7 @@ public class MainActivity extends Activity {
         clipboardManager = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
 
         rootContainer = new FrameLayout(this);
-        rootContainer.setBackgroundColor(Color.parseColor("#090B0E"));
+        rootContainer.setBackgroundColor(Color.parseColor("#0A0B0D"));
         setContentView(rootContainer);
 
         // 统一消费 SystemBars / Cutout / IME insets，避免与 adjustResize 产生软键盘双倍底部留白
@@ -141,7 +141,7 @@ public class MainActivity extends Activity {
         });
 
         webView = new WebView(this);
-        webView.setBackgroundColor(Color.parseColor("#090B0E"));
+        webView.setBackgroundColor(Color.parseColor("#0A0B0D"));
         webView.setOverScrollMode(View.OVER_SCROLL_NEVER);
         rootContainer.addView(webView, new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
@@ -413,7 +413,7 @@ public class MainActivity extends Activity {
     @SuppressWarnings("deprecation")
     private void applySystemBarAppearance(boolean isLight) {
         isLightSystemBars = isLight;
-        int bgColor = isLight ? Color.parseColor("#FFFFFF") : Color.parseColor("#090B0E");
+        int bgColor = isLight ? Color.parseColor("#ECEAE4") : Color.parseColor("#0A0B0D");
         rootContainer.setBackgroundColor(bgColor);
         getWindow().setStatusBarColor(bgColor);
         getWindow().setNavigationBarColor(bgColor);

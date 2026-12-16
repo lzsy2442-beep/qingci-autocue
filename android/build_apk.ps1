@@ -3,6 +3,7 @@
 param(
     [string]$ToolsRoot = $(if ($env:LITEPROMPTER_TOOLS_ROOT) { $env:LITEPROMPTER_TOOLS_ROOT } else { Join-Path $env:USERPROFILE ".liteprompter-tools" }),
     [string]$OutApk = "",
+    [switch]$DevelopmentKey,
     [string]$KeystorePath = $(if ($env:LITEPROMPTER_KEYSTORE) { $env:LITEPROMPTER_KEYSTORE } else { "" }),
     [string]$KeyAlias = "liteprompter",
     [string]$KeystorePass = $env:LITEPROMPTER_KS_PASS
@@ -23,8 +24,11 @@ $nsMgr = New-Object System.Xml.XmlNamespaceManager($manifestXml.NameTable)
 $nsMgr.AddNamespace("android", "http://schemas.android.com/apk/res/android")
 $verName = $manifestXml.manifest.GetAttribute("versionName", "http://schemas.android.com/apk/res/android")
 if (-not $verName) { $verName = "dev" }
+$ExplicitOutApk = $PSBoundParameters.ContainsKey('OutApk') -and [bool]$OutApk
+$ExplicitKeystorePath = $PSBoundParameters.ContainsKey('KeystorePath') -and [bool]$KeystorePath
+$DefaultReleaseApk = Join-Path $ProjectRoot ("轻词提词器-v" + $verName + ".apk")
 if (-not $OutApk) {
-    $OutApk = Join-Path $ProjectRoot ("轻词提词器-v" + $verName + ".apk")
+    $OutApk = $DefaultReleaseApk
 }
 
 # 校验 ToolsRoot 合法性，防止误删任意目录
@@ -33,11 +37,6 @@ if (-not $ToolsRoot -or -not (Test-Path $ToolsRoot)) {
 }
 $ResolvedToolsRoot = (Resolve-Path $ToolsRoot).Path
 # 使用纯 ASCII 临时构建目录，避免 Windows 下 aapt2 / d8 对中文路径不兼容
-$BuildDir = Join-Path $ResolvedToolsRoot "build-stage"
-if ((Split-Path -Leaf $BuildDir) -ne "build-stage" -or (Split-Path -Parent $BuildDir) -ne $ResolvedToolsRoot) {
-    throw "临时构建目录校验失败: $BuildDir"
-}
-
 function Find-RealPython {
     $candidates = @()
     if ($env:LITEPROMPTER_PYTHON -and (Test-Path $env:LITEPROMPTER_PYTHON)) {
@@ -89,8 +88,24 @@ if (-not $KeystorePath) {
     $KeystorePath = Join-Path $ResolvedToolsRoot "liteprompter-release-2020.jks"
 }
 
+if ($DevelopmentKey) {
+    if (-not $ExplicitOutApk) {
+        $OutApk = Join-Path $ResolvedToolsRoot "LitePrompter-dev-$verName.apk"
+    } else {
+        $resolvedOut = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutApk)
+        $resolvedDef = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($DefaultReleaseApk)
+        if ($resolvedOut.Equals($resolvedDef, [System.StringComparison]::OrdinalIgnoreCase)) {
+            throw "使用 -DevelopmentKey 时不能将测试签名包直接输出到正式发布包路径 ($DefaultReleaseApk)，请指定其他 -OutApk 路径"
+        }
+    }
+    if (-not $ExplicitKeystorePath) {
+        $KeystorePath = Join-Path $ResolvedToolsRoot "liteprompter-dev.jks"
+    }
+} elseif (-not (Test-Path -LiteralPath $KeystorePath -PathType Leaf)) {
+    throw "发布密钥缺失。个人测试请显式使用 -DevelopmentKey。"
+}
 $dpapiPassFile = Join-Path $ResolvedToolsRoot "ks-pass.dpapi"
-if (-not $KeystorePass -and (Test-Path $dpapiPassFile)) {
+if (-not $DevelopmentKey -and -not $KeystorePass -and (Test-Path $dpapiPassFile)) {
     try {
         $enc = (Get-Content -Path $dpapiPassFile -Raw -Encoding UTF8).Trim()
         if ($enc) {
@@ -121,7 +136,9 @@ if (-not $KeystorePass -or $KeystorePass.Length -lt 6) {
 }
 
 Write-Host "[1/6] 准备暂存构建目录、Web 静态资源与全分辨率图标（不污染源码树）..." -ForegroundColor Cyan
-if (Test-Path $BuildDir) { Remove-Item -Recurse -Force $BuildDir }
+. (Join-Path $ProjectRoot 'build-common.ps1')
+Invoke-LiteBuild $ResolvedToolsRoot $OutApk {
+param($BuildDir)
 $wwwDir = Join-Path $BuildDir "assets\www"
 $genDir = Join-Path $BuildDir "gen"
 $objDir = Join-Path $BuildDir "obj"
@@ -267,7 +284,7 @@ Write-Host "[6/6] 校验/生成本地签名密钥并执行 v1+v2+v3 签名..." -
 $prevPassEnv = $env:LITEPROMPTER_KS_PASS
 $env:LITEPROMPTER_KS_PASS = $KeystorePass
 try {
-    if (-not (Test-Path $KeystorePath)) {
+    if ($DevelopmentKey -and -not (Test-Path -LiteralPath $KeystorePath)) {
         & $keytool -genkeypair -v `
             -keystore $KeystorePath `
             -alias $KeyAlias `
@@ -311,10 +328,16 @@ try {
 & $zipalign -c -v 4 $signedStageApk | Select-Object -Last 3
 if ($LASTEXITCODE -ne 0) { throw "zipalign 复检失败" }
 
-& $apksigner verify --min-sdk-version 23 --verbose --print-certs $signedStageApk
+$verification = & $apksigner verify --min-sdk-version 23 --verbose --print-certs $signedStageApk
 if ($LASTEXITCODE -ne 0) { throw "APK 签名验证失败" }
 
-Copy-Item -Path $signedStageApk -Destination $OutApk -Force
+$verification | Write-Output
+if (-not $DevelopmentKey -and -not ($verification -match '^Signer #1 certificate SHA-256 digest: aaa8a9bfc204208d88b30abb6711fa967e3d110193c02d6d9300ba1caa4b1f49$')) {
+    throw "APK 签名证书与发布证书不一致"
+}
+Publish-LitePackage $signedStageApk $OutApk
 $sizeKB = [math]::Round((Get-Item $OutApk).Length / 1024, 1)
 Write-Host ""
 Write-Host "APK 构建成功: $OutApk ($sizeKB KB)" -ForegroundColor Green
+
+}

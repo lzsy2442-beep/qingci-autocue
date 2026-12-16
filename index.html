@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; object-src 'none'; base-uri 'none';" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
-  <meta name="theme-color" content="#090b0e" />
+  <meta name="theme-color" content="#0A0B0D" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
   <meta name="apple-mobile-web-app-title" content="轻词提词器" />
@@ -38,7 +38,7 @@
       </div>
 
       <div class="topbar-right">
-        <button id="btnQuickPaste" class="btn btn-secondary" title="从剪贴板粘贴内容">
+        <button id="btnQuickPaste" aria-label="粘贴" class="btn btn-secondary" title="从剪贴板粘贴内容">
           <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
             <path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"></path>
             <rect x="8" y="2" width="8" height="4" rx="1" ry="1"></rect>
@@ -46,7 +46,7 @@
           <span>粘贴</span>
         </button>
 
-        <button id="btnImportExport" class="btn btn-secondary" title="导入或导出稿件">
+        <button id="btnImportExport" aria-label="导入或导出稿件" class="btn btn-secondary" title="导入或导出稿件">
           <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
             <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
             <polyline points="7 10 12 15 17 10"></polyline>
@@ -96,8 +96,8 @@
       <!-- 左侧稿件库 -->
       <aside id="sidebar" class="sidebar" aria-label="稿件列表">
         <div class="sidebar-actions">
-          <button id="btnNewScript" class="btn btn-primary btn-block">
-            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round">
+          <button id="btnNewScript" class="btn btn-accent-soft btn-block">
+            <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
               <line x1="12" y1="5" x2="12" y2="19"></line>
               <line x1="5" y1="12" x2="19" y2="12"></line>
             </svg>
@@ -167,27 +167,46 @@
         <div class="editor-toolbar" role="toolbar" aria-label="编辑与口播标记工具">
           <div class="toolbar-group">
             <button class="tool-chip" data-action="highlight" title="用 ==文字== 标记重点，提词时高亮显示">
-              <span class="chip-dot chip-dot-hl"></span>重点高亮
+              <span class="chip-dot chip-dot-hl"></span><span>重点高亮</span>
             </button>
             <button class="tool-chip" data-action="chapter" title="用 # 标题 分段，提词时支持章节快跳">
-              <span class="chip-tag">#</span>章节标题
+              <span class="chip-tag">#</span><span>章节标题</span>
             </button>
             <button class="tool-chip" data-action="pause" title="插入 [停顿] 呼吸提示">
-              ⏸ 停顿
+              <svg class="chip-icon" viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <rect x="6" y="4" width="4" height="16" rx="1"></rect>
+                <rect x="14" y="4" width="4" height="16" rx="1"></rect>
+              </svg>
+              <span>停顿</span>
             </button>
             <button class="tool-chip" data-action="cue" title="用 ((动作或语气)) 添加表演备注">
-              💡 备注
+              <svg class="chip-icon" viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"></path>
+              </svg>
+              <span>备注</span>
             </button>
           </div>
           <div class="toolbar-group">
             <button class="tool-chip" data-action="format" title="自动清理多余空行和杂乱空格">
-              ✨ 整理排版
+              <svg class="chip-icon" viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="m12 3-1.9 5.8a2 2 0 0 1-1.3 1.3L3 12l5.8 1.9a2 2 0 0 1 1.3 1.3L12 21l1.9-5.8a2 2 0 0 1 1.3-1.3L21 12l-5.8-1.9a2 2 0 0 1-1.3-1.3L12 3Z"></path>
+              </svg>
+              <span>整理排版</span>
             </button>
             <button class="tool-chip" data-action="copy" title="复制全文到剪贴板">
-              复制全文
+              <svg class="chip-icon" viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect>
+                <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path>
+              </svg>
+              <span>复制全文</span>
             </button>
             <button class="tool-chip tool-chip-danger" data-action="clear" title="清空当前正文">
-              清空
+              <svg class="chip-icon" viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M3 6h18"></path>
+                <path d="M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"></path>
+                <path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"></path>
+              </svg>
+              <span>清空</span>
             </button>
           </div>
         </div>
@@ -198,7 +217,7 @@
             id="scriptContentInput"
             class="content-textarea"
             spellcheck="false"
-            placeholder="在此输入或直接粘贴您的提词内容...&#10;&#10;💡 实用小技巧：&#10;• 用 ==重要词汇== 在提词时自动荧光高亮&#10;• 行首加 # 标题 即可在提词时按章节一键跳转&#10;• 用 [停顿] 提醒换气，用 ((微笑看镜头)) 添加动作提示&#10;• 支持导入 Word (.docx) / .txt / .md 文件（电脑端可直接拖入）"
+            placeholder="在此输入或直接粘贴您的提词内容...&#10;&#10;实用小技巧：&#10;• 用 ==重要词汇== 在提词时自动高亮标记&#10;• 行首加 # 标题 即可在提词时按章节一键跳转&#10;• 用 [停顿] 提醒换气，用 ((微笑看镜头)) 添加动作提示&#10;• 支持导入 Word (.docx) / .txt / .md 文件（电脑端可直接拖入）"
           ></textarea>
         </div>
 
@@ -392,7 +411,12 @@
     <aside id="settingsDrawer" class="prompter-drawer" hidden aria-label="提词参数设置">
       <div class="drawer-header">
         <h3>提词参数</h3>
-        <button id="btnCloseSettings" class="hud-icon-btn" aria-label="关闭设置">✕</button>
+        <button id="btnCloseSettings" class="hud-icon-btn" aria-label="关闭设置">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <line x1="18" y1="6" x2="6" y2="18"></line>
+            <line x1="6" y1="6" x2="18" y2="18"></line>
+          </svg>
+        </button>
       </div>
       <div class="drawer-body">
         <div class="setting-row">
@@ -472,11 +496,11 @@
         <div class="setting-row">
           <div class="setting-label"><span>提词配色方案</span></div>
           <div class="theme-swatches" id="swatchGroup">
-            <button class="swatch active" data-val="oled-white" title="纯黑白字（防反光推荐）" style="background:#000;color:#fff;">黑白</button>
-            <button class="swatch" data-val="oled-amber" title="纯黑暖黄" style="background:#000;color:#fde047;">黑黄</button>
-            <button class="swatch" data-val="oled-green" title="纯黑护眼绿" style="background:#000;color:#4ade80;">黑绿</button>
-            <button class="swatch" data-val="slate-soft" title="深灰柔和" style="background:#181c24;color:#e2e8f0;">深灰</button>
-            <button class="swatch" data-val="paper-light" title="白底黑字" style="background:#f8fafc;color:#0f172a;">白黑</button>
+            <button class="swatch active" data-val="oled-white" title="纯黑白字（防反光推荐）" style="background:#000000;color:#F5F4EE;">黑白</button>
+            <button class="swatch" data-val="oled-amber" title="纯黑暖黄" style="background:#000000;color:#F5DC8C;">黑黄</button>
+            <button class="swatch" data-val="oled-green" title="纯黑护眼绿" style="background:#000000;color:#9DC882;">黑绿</button>
+            <button class="swatch" data-val="slate-soft" title="墨灰柔和" style="background:#1C1B1A;color:#CECDC3;">墨灰</button>
+            <button class="swatch" data-val="paper-light" title="暖纸墨字" style="background:#FFFCF0;color:#100F0F;">暖纸</button>
           </div>
         </div>
 
@@ -508,7 +532,12 @@
     <aside id="chaptersDrawer" class="prompter-drawer" hidden aria-label="章节跳转">
       <div class="drawer-header">
         <h3>章节目录</h3>
-        <button id="btnCloseChapters" class="hud-icon-btn" aria-label="关闭目录">✕</button>
+        <button id="btnCloseChapters" class="hud-icon-btn" aria-label="关闭目录">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <line x1="18" y1="6" x2="6" y2="18"></line>
+            <line x1="6" y1="6" x2="18" y2="18"></line>
+          </svg>
+        </button>
       </div>
       <div id="chaptersList" class="drawer-body chapters-list"></div>
     </aside>
@@ -520,12 +549,23 @@
     <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="pasteModalTitle">
       <div class="modal-header">
         <h3 id="pasteModalTitle">粘贴提词内容</h3>
-        <button class="icon-btn modal-close" data-close="pasteModal" aria-label="关闭">✕</button>
+        <button class="icon-btn modal-close" data-close="pasteModal" aria-label="关闭">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <line x1="18" y1="6" x2="6" y2="18"></line>
+            <line x1="6" y1="6" x2="18" y2="18"></line>
+          </svg>
+        </button>
       </div>
       <div class="modal-body">
         <p id="pasteModalHint" class="modal-hint">您可以点击下方「读取剪贴板」，或直接在输入框内长按粘贴 / Ctrl+V。</p>
         <div class="paste-action-top">
-          <button id="btnReadClipboardDirect" class="btn btn-secondary btn-sm">📋 一键读取系统剪贴板</button>
+          <button id="btnReadClipboardDirect" class="btn btn-secondary btn-sm">
+            <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"></path>
+              <rect x="8" y="2" width="8" height="4" rx="1" ry="1"></rect>
+            </svg>
+            <span>一键读取系统剪贴板</span>
+          </button>
           <button id="btnClearPasteArea" class="btn btn-ghost btn-sm">清空框内</button>
         </div>
         <textarea id="pasteTextarea" class="modal-textarea" rows="5" placeholder="在此粘贴提词文本..."></textarea>
@@ -543,7 +583,12 @@
     <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="ioModalTitle">
       <div class="modal-header">
         <h3 id="ioModalTitle">导入、导出与本地备份</h3>
-        <button class="icon-btn modal-close" data-close="ioModal" aria-label="关闭">✕</button>
+        <button class="icon-btn modal-close" data-close="ioModal" aria-label="关闭">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <line x1="18" y1="6" x2="6" y2="18"></line>
+            <line x1="6" y1="6" x2="18" y2="18"></line>
+          </svg>
+        </button>
       </div>
       <div class="modal-body io-grid">
         <div id="corruptRepairSection" class="io-section io-section-warn" hidden>
@@ -601,7 +646,12 @@
     <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="shortcutsModalTitle">
       <div class="modal-header">
         <h3 id="shortcutsModalTitle">快捷键与蓝牙遥控器说明</h3>
-        <button class="icon-btn modal-close" data-close="shortcutsModal" aria-label="关闭">✕</button>
+        <button class="icon-btn modal-close" data-close="shortcutsModal" aria-label="关闭">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <line x1="18" y1="6" x2="6" y2="18"></line>
+            <line x1="6" y1="6" x2="18" y2="18"></line>
+          </svg>
+        </button>
       </div>
       <div class="modal-body">
         <div class="shortcut-list">

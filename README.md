@@ -2,15 +2,39 @@
 
 轻词是一款**轻量、完全本地运行**的提词器，提供 Web / PWA、Windows 和 Android 版本。支持 Word 稿件导入、全文搜索、全屏滚动提词、章节跳转、四态镜像和本地备份。稿件保存在当前设备，无需账号，应用内无广告。
 
-## 快速开始 · v1.7.2
+## 快速开始 · v1.7.6
 
 | 平台 | 如何使用 |
 | --- | --- |
 | Web / iPad | 用浏览器打开 `index.html`，或通过 HTTPS 部署后安装为 PWA。在 Windows 本机可双击 [启动本地服务.bat](./启动本地服务.bat)，默认端口为 `8088`。 |
-| Windows 10 / 11 x64 | 下载并运行 [Windows 安装包](https://github.com/lzsy2442-beep/qingci-autocue/releases/download/v1.7.2/LitePrompter-v1.7.2-Windows-Setup.exe)。需要 Microsoft Edge WebView2 Runtime；安装、升级和本地构建见下文。 |
-| Android 6.0+ / 兼容 APK 的鸿蒙设备 | 下载并安装 [Android APK](https://github.com/lzsy2442-beep/qingci-autocue/releases/download/v1.7.2/LitePrompter-v1.7.2.apk)。覆盖升级需沿用同一签名证书。 |
+| Windows 10 / 11 x64 | 运行 `轻词提词器-v1.7.6-Windows-Setup.exe`（公开安装包可前往 [GitHub Releases](https://github.com/lzsy2442-beep/qingci-autocue/releases) 获取）。需要 Microsoft Edge WebView2 Runtime；安装、升级和本地构建见下文。 |
+| Android 6.0+ / 兼容 APK 的鸿蒙设备 | 安装 `轻词提词器-v1.7.6.apk`（公开安装包可前往 [GitHub Releases](https://github.com/lzsy2442-beep/qingci-autocue/releases) 获取）。覆盖升级需沿用同一签名证书。 |
 
 安装包随 GitHub Release 提供。仓库内的构建脚本、本地构建命令、安装包体积和 SHA-256 校验值见下方各平台章节。
+
+### v1.7.6 更新
+
+- **延迟迁移与原生退出全链闭环**：迟到的 v1 迁移一旦提交即全局登记映射，即便紧随迁移的写入失败或由「恢复备份」先触发迁移，后续重试仍能准确导向新 ID 保护同 ID 孤儿稿；同步与异步多稿刷盘改为追踪活体稿件引用并全面同步映射结果，防止多篇待迁移稿件在原生退出时被跳过；迁移映射全面改用空原型安全词典与属性检查，`constructor`、`toString`、`__proto__` 等特殊 ID 不再污染索引数组；异常索引重建会先迁移未标识的健康 v1 旧库避免被隐藏。
+- **备份回滚与孤儿找回强化**：恢复备份回滚改为先删新建普通键、再核验恢复原键、仅在原键确已恢复时才删除抢救副本；遇双故障保留唯一可读抢救原稿并在界面列名告警；恢复同 ID 备份时遇到磁盘已有健康未入索引孤儿稿，保留本地原文并直接并入目录。
+- **草稿迁移、交互恢复与离线一致性**：修复旧草稿清理失败后多次启动不断克隆重复副本、空间不足导致未迁移旧草稿在列表/备份失踪的问题；删除确认取消或失败时完整恢复定时自动保存与状态栏；独立草稿清空遇跨页冲突转存后同步清空输入框与统计；粘贴至独立草稿失败保留弹窗可重试并明示仅存内存；Service Worker 在缺失资源摘要与当前版本不匹配时触发整版更新检查并拒绝向运行中旧页返回跨版本脚本。
+
+### v1.7.5 更新
+
+- **迁移、恢复与草稿防丢全面加固**：迟到的 v1 迁移撞上同 ID 孤儿稿时自动把编辑重映射到新 ID；备份导入覆盖内部 ID 错配的可读正文前先按新 ID 抢救原稿；旧版草稿数组迁移与启动撞 ID 时保留不同正文；另存独立草稿在互斥锁内取得最新正文与编辑序号再清理草稿；清空失败先完整回滚原状态，不再往恢复副本写空内容或给干净稿件留下空副本。
+- **跨页冲突与状态一致性**：独立草稿发生跨页冲突后即时迁移至单一路经新副本（不重复泄漏副本、状态栏不卡死、并支持安全放弃）；冲突窗打开期间遇远端删稿改走删除恢复流程；打开「粘贴」和「删除」前先等待本页防抖保存落盘，避免单页虚假版本冲突；跨标签 `localStorage.clear()` 重置落盘标记真实保护草稿；恢复备份与清空草稿精确反映当前稿件保存/超限状态；陈旧检查点冲突自动重建恢复键。
+- **离线自愈与构建安装强化**：Service Worker 缓存缺失时联网拉取并用 `CORE_HASHES` 校验补回缓存（遇服务端升级时触发更新检查）；Windows 卸载器自删除失败后锁定终态关闭、首次安装回滚清理新建空开始菜单目录、并行构建加互斥保护 WebView2 缓存；Android `-DevelopmentKey` 支持自定义 `-OutApk` 且禁止误写正式发布包路径。
+
+### v1.7.4 更新
+
+- 修复置顶、清空、粘贴和删除期间的跨页编辑冲突。重建索引时从磁盘读取最新正文，旧版迁移和备份导入遇到冲突时保护本地稿件。
+- 改善窄屏按钮布局、键盘调节和拖动后续播。优化长行标记解析，跨行添加高亮和动作提示时逐行配对。
+- 离线更新会先校验整套网页资源。Windows 安装失败时尝试恢复快捷方式和卸载登记，卸载时提示数据清理失败的具体位置。
+- Windows 和 Android 构建共用根目录的 `build-common.ps1`，采用独立暂存目录和同名输出互斥。Android 发布前校验签名证书。
+
+### v1.7.3 更新
+
+- 全端 UI 视觉重塑：暗色模式采用曜石银黑外壳与抬升 14px 镜面发丝高光画布，浅色模式采用暖石外壳与高克重棉纸画布，正文区与底部控制栏对齐 820px 居中阅读列宽；清除顶栏与编辑工具栏多余方框边框，统一全端线框内联 SVG 图标。
+- 交互与控件细节升级：「开始提词」与提词播放键升级为高对比雕塑主按钮；全站所有滑块（速度、字号、参数抽屉、提词进度）支持实时光学青高亮进度填充；参数抽屉新增圆角拨动开关、3 列权限管理布局及减弱动效适配；同步重塑曜石镜面应用图标、暖纸提词 HUD 过渡与三端启动/系统栏底色。
 
 ### v1.7.2 更新
 
@@ -50,7 +74,7 @@
 
 ## 核心特点
 
-- **极度轻量 · 零依赖**：纯原生 HTML / CSS / JS 构建，不含外部字体或云端脚本，13 项核心网页资产（HTML/CSS/JS/PWA 清单/SW/图标）总计约 **365.9 KiB**（374,708 字节）。
+- **极度轻量 · 零依赖**：纯原生 HTML / CSS / JS 构建，不含外部字体或云端脚本，13 项核心网页资产（HTML/CSS/JS/PWA 清单/SW/图标）总计约 **517.6 KiB**（530,011 字节）。
 - **完全本地运行**：提词稿按篇存储，应用设置也保存在设备本地 `localStorage` 中，提词不依赖网络和登录；支持 Web Locks 跨标签并发互斥（在缺少 Web Locks 的旧环境中自动回退为带归属与有效期双重校验的 `localStorage` 租约锁兜底）。
 - **高效编辑与剪贴板支持**：
   - 顶部一键「粘贴」面板：在安全上下文下经授权可读取系统剪贴板，或直接长按粘贴/`Ctrl+V`，自由选择「作为新稿件 / 替换当前稿件 / 追加到末尾」。
@@ -74,11 +98,11 @@
 
 ## Windows PC 桌面独立安装包（Setup）
 
-项目新增纯本地 Windows 桌面客户端与图形化安装包（`windows/`），基于系统内置 .NET Framework 与 Microsoft Edge WebView2 运行时构建，当前 `v1.7.2` 安装包体积仅约 **487 KiB**（498,688 字节），适用于 64 位 Windows 10 / Windows 11 电脑及平板：
+项目新增纯本地 Windows 桌面客户端与图形化安装包（`windows/`），基于系统内置 .NET Framework 与 Microsoft Edge WebView2 运行时构建，当前 `v1.7.6` 安装包体积仅约 **667.5 KiB**（683,520 字节），适用于 64 位 Windows 10 / Windows 11 电脑及平板：
 
 - **独立安装与升级**：首次安装选择空目录。升级沿用系统登记的安装目录。需要改路径时，先卸载并保留文稿，再重新安装。默认位置为 `%LocalAppData%\Programs\LitePrompter`。升级前完整解包，替换失败时还原已替换的程序文件。卸载仅清理已知程序文件，可按需清除本地文稿。
 - **纯本地虚拟源 & 零外网访问**：所有前端代码内嵌在 `LitePrompter.exe` 中，仅通过 `https://liteprompter.local/` 加载白名单静态资源，屏蔽外网跳转；本地稿件与参数存储在 `%LocalAppData%\LitePrompter\WebView2Data\`，覆盖升级不丢稿。
-- **Windows 安装包校验**：当前 EXE 未附 Authenticode 签名。具备可信发布证书时，可用 `-CodeSigningThumbprint` 和可选的 `-TimestampServer` 构建签名包。SHA-256 为 `d32bbf245a9d68bda56adf2eb37013e2c847a7bcee79d5302b50b17244c8ca7d`。
+- **Windows 安装包校验**：当前 EXE 未附 Authenticode 签名。具备可信发布证书时，可用 `-CodeSigningThumbprint` 和可选的 `-TimestampServer` 构建签名包。SHA-256 为 `00a2e05202b8e1c4318ecac9613ae9f6276007c4289fe6112909fc58725221a2`。
 - **桌面原生融合体验**：
   - 单实例防重开（再次双击自动唤醒已打开窗口）与窗口尺寸/最大化状态记忆；
   - DWM 深/浅色标题栏自适应、真实无边框全屏提词（`F` 键或全屏按钮）与系统防息屏（`SetThreadExecutionState`）；
@@ -92,21 +116,21 @@
 
 ## Android / 鸿蒙平板独立安装包（APK）
 
-项目同时提供超轻量纯本地 Android 原生容器（`android/`），当前 `v1.7.2` 打包后的 APK 体积约 **177.7 KiB**（181,953 字节），适用于 Android 6.0+ 及兼容 APK 的鸿蒙设备：
+项目同时提供超轻量纯本地 Android 原生容器（`android/`），当前 `v1.7.6` 打包后的 APK 体积约 **285.7 KiB**（292,545 字节），适用于 Android 6.0+ 及兼容 APK 的鸿蒙设备：
 
 - **零联网权限 · 禁止系统备份**：清单仅声明麦克风权限（启用语音跟随时申请），无需联网或全盘存储权限，且设置 `android:allowBackup="false"`，所有稿件严格留在本机设备内部存储。
 - **原生直通能力**：一键直读/直写系统剪贴板、提词自动保持屏幕常亮（`FLAG_KEEP_SCREEN_ON`）、系统级沉浸全屏隐藏状态栏、系统返回键逐级退出并自动落盘。
 - **文件导出路径**：在 APK 内导出的 `.txt` / `.md` 文稿和 `.json` 全量备份默认保存在平板 **`Download/LitePrompter/`** 目录（Android 9 及以下保存在应用专属 Documents 目录并自动避让重名文件）。
 - **与浏览器/PWA 数据隔离**：APK 内置独立的本地存储空间，与系统浏览器/PWA 中的稿件互不相通；如需跨端同步，请在右上角「导入/导出」导出 `.json` 全量备份并在目标端一键恢复。
-- **APK 文件 SHA-256**：`b8ae60be3129f9396781423f77be4a9a4b8fdd34b8662f319f1c33a8adee5ec2`。
+- **APK 文件 SHA-256**：`60e5c17173184192d159132c2b35a383531a56146971211390f17b8be3126021`。
 - **签名证书 SHA-256 指纹**：
   ```text
   aaa8a9bfc204208d88b30abb6711fa967e3d110193c02d6d9300ba1caa4b1f49
   ```
-- **自行本地重新打包**：无需 Android Studio / Gradle，提前设置签名口令环境变量后运行 [android/build_apk.ps1](./android/build_apk.ps1) 即可（也可留空按提示安全输入）：
+- **Android 构建**　正式发布需要原始密钥库和签名口令，脚本会在替换 APK 前核对证书指纹。个人测试可使用下方命令，按提示输入开发密钥口令。开发密钥和测试包 `LitePrompter-dev-1.7.6.apk` 保存到工具目录，默认是 `%USERPROFILE%\.liteprompter-tools`。测试包与正式包签名不同，建议在独立测试设备上使用。
+
   ```powershell
-  $env:LITEPROMPTER_KS_PASS = "你的密钥库口令"
-  powershell -NoProfile -ExecutionPolicy Bypass -File ".\android\build_apk.ps1"
+  powershell -NoProfile -ExecutionPolicy Bypass -File ".\android\build_apk.ps1" -DevelopmentKey
   ```
 
 ---

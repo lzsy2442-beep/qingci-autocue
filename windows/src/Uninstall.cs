@@ -97,9 +97,16 @@ namespace LitePrompterSetup
             Application.DoEvents();
 
             string err;
-            if (!ExecuteUninstall(_installDir, _chkRemoveData.Checked, out err))
+            bool unregDone;
+            if (!ExecuteUninstall(_installDir, _chkRemoveData.Checked, out err, out unregDone))
             {
                 MessageBox.Show(this, "卸载遇到异常：" + err, "卸载提示", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                if (unregDone)
+                {
+                    _lblStatus.Text = "程序已卸载，请关闭后手动删除卸载器。";
+                    Close();
+                    return;
+                }
                 _btnUninstall.Enabled = true;
                 _btnCancel.Enabled = true;
                 _lblStatus.Text = "";
@@ -113,7 +120,14 @@ namespace LitePrompterSetup
 
         public static bool ExecuteUninstall(string installDir, bool removeUserData, out string error)
         {
+            bool unregDone;
+            return ExecuteUninstall(installDir, removeUserData, out error, out unregDone);
+        }
+
+        public static bool ExecuteUninstall(string installDir, bool removeUserData, out string error, out bool registrationRemoved)
+        {
             error = "";
+            registrationRemoved = false;
             try
             {
                 installDir = InstallFiles.NormalizeDirectory(installDir);
@@ -148,11 +162,28 @@ namespace LitePrompterSetup
                         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
                         "LitePrompter"
                     );
-                    TryDeleteDirectory(userData);
+                    try
+                    {
+                        if ((File.GetAttributes(userData) & FileAttributes.ReparsePoint) != 0)
+                            throw new IOException("数据目录为链接，已停止清理");
+                        Directory.Delete(userData, true);
+                    }
+                    catch (FileNotFoundException) { }
+                    catch (DirectoryNotFoundException) { }
+                    catch (Exception failure)
+                    {
+                        throw new IOException("本地数据清理失败，请关闭占用程序后重新运行卸载程序或手动清理：" +
+                            userData + "\n" + failure.Message, failure);
+                    }
                 }
 
                 Registry.CurrentUser.DeleteSubKeyTree(InstallFiles.RegistryPath, false);
-                ScheduleSelfDelete(selfPath, installDir);
+                registrationRemoved = true;
+                try { ScheduleSelfDelete(selfPath, installDir); }
+                catch (Exception failure)
+                {
+                    throw new IOException("程序已卸载，退出后请手动删除卸载器：" + selfPath + "\n" + failure.Message);
+                }
                 return true;
             }
             catch (Exception ex)
@@ -167,7 +198,7 @@ namespace LitePrompterSetup
         {
             const string cleanup =
                 "Wait-Process -Id ([int]$env:LITEPROMPTER_UNINSTALL_PID) -ErrorAction SilentlyContinue; " +
-                "Remove-Item -LiteralPath $env:LITEPROMPTER_UNINSTALL_EXE -ErrorAction SilentlyContinue; " +
+                "for ($attempt=0; $attempt -lt 5; $attempt++) { try { Remove-Item -LiteralPath $env:LITEPROMPTER_UNINSTALL_EXE -ErrorAction Stop; break } catch { Start-Sleep -Milliseconds 500 } }; " +
                 "try { [IO.Directory]::Delete($env:LITEPROMPTER_UNINSTALL_DIR, $false) } catch {}";
             string encoded = Convert.ToBase64String(System.Text.Encoding.Unicode.GetBytes(cleanup));
             string powershell = Path.Combine(Environment.SystemDirectory, @"WindowsPowerShell\v1.0\powershell.exe");
@@ -189,18 +220,6 @@ namespace LitePrompterSetup
                 {
                     File.SetAttributes(path, FileAttributes.Normal);
                     File.Delete(path);
-                }
-            }
-            catch { }
-        }
-
-        private static void TryDeleteDirectory(string path)
-        {
-            try
-            {
-                if (Directory.Exists(path) && (File.GetAttributes(path) & FileAttributes.ReparsePoint) == 0)
-                {
-                    Directory.Delete(path, true);
                 }
             }
             catch { }

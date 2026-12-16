@@ -8,7 +8,7 @@
   const NS = (global.LitePrompter = global.LitePrompter || {});
 
   const CHAPTER_RE = /^#{1,3}\s+(.+)$/;
-  const TOKEN_RE = /(==([^\n]+?)==|\(\(([^\n]+?)\)\)|（（([^\n]+?)））|\[停顿\]|【停顿】)/g;
+  const TOKEN_START = /==|\(\(|（（|\[停顿\]|【停顿】/g;
 
   function escapeHtml(str) {
     return String(str)
@@ -31,28 +31,31 @@
    */
   function tokenizeLine(rawLine) {
     const line = String(rawLine || '');
-    TOKEN_RE.lastIndex = 0;
     const tokens = [];
     let lastIndex = 0;
+    // 同一类结束标记一旦查找失败，后面的起始符也不可能配对。
+    const exhausted = new Set();
+    TOKEN_START.lastIndex = 0;
     let match;
-
-    while ((match = TOKEN_RE.exec(line)) !== null) {
-      if (match.index > lastIndex) {
-        tokens.push({ type: 'text', text: line.slice(lastIndex, match.index) });
+    while ((match = TOKEN_START.exec(line))) {
+      const marker = match[0];
+      const close = marker === '==' ? '==' : marker === '((' ? '))' : marker === '（（' ? '））' : '';
+      if (exhausted.has(marker)) continue;
+      const start = TOKEN_START.lastIndex;
+      const end = close ? line.indexOf(close, start + 1) : start;
+      if (end < 0) {
+        exhausted.add(marker);
+        continue;
       }
-
-      if (match[2] !== undefined) {
-        tokens.push({ type: 'hl', text: match[2] });
-      } else if (match[3] !== undefined || match[4] !== undefined) {
-        const cueText = (match[3] || match[4] || '').trim();
-        if (cueText) {
-          tokens.push({ type: 'cue', text: cueText });
-        }
-      } else {
-        tokens.push({ type: 'pause', text: '停顿' });
+      if (match.index > lastIndex) tokens.push({ type: 'text', text: line.slice(lastIndex, match.index) });
+      if (!close) tokens.push({ type: 'pause', text: '停顿' });
+      else if (marker === '==') tokens.push({ type: 'hl', text: line.slice(start, end) });
+      else {
+        const cue = line.slice(start, end).trim();
+        if (cue) tokens.push({ type: 'cue', text: cue });
       }
-
-      lastIndex = TOKEN_RE.lastIndex;
+      lastIndex = end + close.length;
+      TOKEN_START.lastIndex = lastIndex;
     }
 
     if (lastIndex < line.length) {
@@ -206,12 +209,9 @@
       .replace(/\r\n?/g, '\n')
       .split('\n')
       .map(function (l) {
-        return l
-          .trim()
-          .replace(/^#{1,3}\s+/, '')
-          .replace(/==/g, '')
-          .replace(/\(\([^\n]+?\)\)|（（[^\n]+?））/g, '')
-          .replace(/\[停顿\]|【停顿】/g, '')
+        return tokenizeLine(l.trim().replace(/^#{1,3}\s+/, ''))
+          .filter(token => token.type === 'text' || token.type === 'hl')
+          .map(token => token.text).join('').replace(/==/g, '')
           .replace(/\s+/g, ' ')
           .trim();
       })

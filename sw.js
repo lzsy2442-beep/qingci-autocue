@@ -1,9 +1,6 @@
-/* 轻词提词器 Service Worker - 严格内容类型校验 + 智能竞速超时 + 作用域隔离 */
+/* 轻词提词器 Service Worker - 整版资源摘要校验 + 缓存优先 + 作用域隔离 */
 const CACHE_PREFIX = 'liteprompter-';
-const CACHE_VERSION = 'v1.7.2';
-const NETWORK_TIMEOUT_WITH_CACHE_MS = 1500;
-const NETWORK_TIMEOUT_NO_CACHE_MS = 20000;
-
+const CACHE_VERSION = 'v1.7.6';
 const CORE_ASSETS = [
   './',
   './index.html',
@@ -19,6 +16,22 @@ const CORE_ASSETS = [
   './assets/icon-192.png',
   './assets/icon-512.png'
 ];
+
+const CORE_HASHES = {
+  "./": "33a2cdad7da1fad74dd11a9ff6b2f2a401753daa671ccb669c0ab3b0d8c36046",
+  "./index.html": "33a2cdad7da1fad74dd11a9ff6b2f2a401753daa671ccb669c0ab3b0d8c36046",
+  "./manifest.webmanifest": "458ab89309e7599382f66d78b9015f44b755ee4db40d0a787cf3bdefc23513d5",
+  "./css/styles.css": "5ac3d33b1927dfd0210094600bde481ddfebaf1a9e769488aa054cf90665420c",
+  "./js/storage.js": "e29a0c7e5f07d9de2c9c9d5a1e80171ef9cd9a16252791c40ddf57c5d126e408",
+  "./js/parser.js": "9017258bb075869e4e8b95f3542b6eda9d0611940c52cd7422081b691ba032a5",
+  "./js/docx.js": "5e849acc78b088d9a9f4b5013c720e5a1dd19cd16a41b4a171b755d4e9160752",
+  "./js/prompter.js": "db1f58eb31e870cbca50accb7f7ed803229786dcc7c5355d429328bbbc398f61",
+  "./js/app.js": "bbb23cc055a030208d2a3dec9730b49ae50d0bd9f0fd5528d4601b62a5eb7620",
+  "./assets/icon.svg": "6da03c0d66b313079b2e10bb18fd9ebf6d2e42c918611f99d663435293e02e26",
+  "./assets/icon-180.png": "f50627629eac2cc1becd8e1d5ee63f1446d9cce267e755edea4fe07a3437811c",
+  "./assets/icon-192.png": "3b9867bf9dbd4450f788492644dfa7e27527dce2ee3f106f4aca353f4b7da637",
+  "./assets/icon-512.png": "f8b4eb6f98301916c3facf5a9ddde5a3bc451879edb63aa9f6e5f28a60501ede"
+};
 
 function computeScopeKey() {
   const scope = (self.registration && self.registration.scope) || self.location.origin + '/';
@@ -63,22 +76,27 @@ function isValidResponseForPath(pathname, response) {
   return !ct.includes('text/html');
 }
 
-self.addEventListener('install', (event) => {
-  event.waitUntil(
-    caches.open(CACHE_NAME).then((cache) =>
-      Promise.all(
-        CORE_ASSETS.map((url) => {
-          const resolved = new URL(url, self.registration.scope);
-          return fetch(new Request(url, { cache: 'reload' })).then((res) => {
-            if (!isValidResponseForPath(resolved.pathname, res)) {
-              throw new Error('Invalid content-type for precache: ' + url);
-            }
-            return cache.put(url, res);
-          });
-        })
-      )
-    ).then(() => self.skipWaiting())
-  );
+async function matchesRelease(url, response) {
+  if (!isValidResponseForPath(new URL(url, self.registration.scope).pathname, response)) return false;
+  const bytes = url.endsWith('.png') ? await response.arrayBuffer()
+    : new TextEncoder().encode((await response.text()).replace(/\r\n/g, '\n'));
+  const digest = await crypto.subtle.digest('SHA-256', bytes);
+  const hash = Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join('');
+  return hash === CORE_HASHES[url];
+}
+
+self.addEventListener('install', event => {
+  // 全部资源校验通过后才写新版本缓存，安装中断时旧 worker 继续服务。
+  event.waitUntil((async () => {
+    const resources = await Promise.all(CORE_ASSETS.map(async url => {
+      const response = await fetch(new URL(url, self.registration.scope), { cache: 'reload' });
+      if (!await matchesRelease(url, response.clone())) throw new Error('资源版本不一致 ' + url);
+      return [url, response];
+    }));
+    const cache = await caches.open(CACHE_NAME);
+    await Promise.all(resources.map(([url, response]) => cache.put(url, response)));
+    await self.skipWaiting();
+  })());
 });
 
 self.addEventListener('activate', (event) => {
@@ -99,23 +117,6 @@ function isNavigationRequest(request) {
   return accept.includes('text/html');
 }
 
-function getNormalizedCacheKey(req, reqUrl) {
-  if (!reqUrl.search) return req;
-  if (reqUrl.pathname.endsWith('/') || reqUrl.pathname.endsWith('/index.html')) {
-    return new Request(reqUrl.origin + reqUrl.pathname);
-  }
-  return null;
-}
-
-function fetchWithTimeout(req, timeoutMs) {
-  if (typeof AbortController === 'undefined') {
-    return fetch(req);
-  }
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
-  return fetch(req, { signal: controller.signal }).finally(() => clearTimeout(timer));
-}
-
 function matchFromCache(req, reqUrl, isNav) {
   return caches.open(CACHE_NAME).then((cache) =>
     cache.match(req, { ignoreSearch: isNav }).then((cached) => {
@@ -130,6 +131,32 @@ function matchFromCache(req, reqUrl, isNav) {
   );
 }
 
+async function recoverMissingAsset(req, reqUrl, isNav, path) {
+  const assetKey = isNav ? (CORE_HASHES[path] ? path : './index.html') : path;
+  if (!CORE_HASHES[assetKey]) return Response.error();
+  try {
+    const netRes = await fetch(new URL(assetKey, self.registration.scope), { cache: 'reload' });
+    if (!netRes || !netRes.ok) return Response.error();
+    if (await matchesRelease(assetKey, netRes.clone())) {
+      try {
+        const cache = await caches.open(CACHE_NAME);
+        await cache.put(assetKey, netRes.clone());
+        if (assetKey === './index.html' && CORE_HASHES['./']) {
+          await cache.put('./', netRes.clone());
+        }
+      } catch (_) {}
+      return netRes;
+    }
+    // 摘要不匹配说明服务端存在跨版更新或部署中断：触发整版 SW 更新检查，绝不将跨版本单个资源交给当前旧页混跑
+    if (self.registration && typeof self.registration.update === 'function') {
+      self.registration.update().catch(() => {});
+    }
+    return Response.error();
+  } catch (_) {
+    return Response.error();
+  }
+}
+
 self.addEventListener('fetch', (event) => {
   const req = event.request;
   if (req.method !== 'GET') return;
@@ -141,34 +168,13 @@ self.addEventListener('fetch', (event) => {
   if (!reqUrl.pathname.startsWith(scopeUrl.pathname)) return;
 
   const isNav = isNavigationRequest(req);
-  const cacheKey = getNormalizedCacheKey(req, reqUrl);
-
+  const path = './' + reqUrl.pathname.slice(scopeUrl.pathname.length);
+  if (!isNav && !CORE_ASSETS.includes(path)) return;
+  const cleanReq = new Request(reqUrl.origin + reqUrl.pathname);
   event.respondWith(
-    // 先探测本地是否存在有效缓存：有缓存时用 1.5s 短超时竞速，无缓存时保留长超时避免慢网被掐断
-    matchFromCache(req, reqUrl, isNav).then((cached) => {
-      const timeoutMs = cached ? NETWORK_TIMEOUT_WITH_CACHE_MS : NETWORK_TIMEOUT_NO_CACHE_MS;
-
-      return fetchWithTimeout(req, timeoutMs)
-        .then((fresh) => {
-          if (fresh && fresh.ok && fresh.type === 'basic' && isValidResponseForPath(reqUrl.pathname, fresh)) {
-            if (cacheKey) {
-              const copy = fresh.clone();
-              event.waitUntil(
-                caches.open(CACHE_NAME)
-                  .then((cache) => cache.put(cacheKey, copy))
-                  .catch(() => {})
-              );
-            }
-            return fresh;
-          }
-
-          // 服务端返回 5xx 或非法的 Content-Type（如脚本返回 HTML）时，优先回退有效缓存
-          if (cached && (!fresh || fresh.status >= 500 || !isValidResponseForPath(reqUrl.pathname, fresh))) {
-            return cached;
-          }
-          return fresh;
-        })
-        .catch(() => cached || Response.error());
+    matchFromCache(cleanReq, reqUrl, isNav).then((cached) => {
+      if (cached) return cached;
+      return recoverMissingAsset(cleanReq, reqUrl, isNav, path);
     })
   );
 });
@@ -182,9 +188,8 @@ self.addEventListener('message', (event) => {
     .then((cache) =>
       Promise.all(
         CORE_ASSETS.map((url) => {
-          const resolved = new URL(url, self.registration.scope);
           return cache.match(url, { ignoreSearch: url === './' }).then((res) =>
-            Boolean(res && isValidResponseForPath(resolved.pathname, res))
+            res ? matchesRelease(url, res) : false
           );
         })
       )

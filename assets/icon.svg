@@ -1,22 +1,36 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
   <defs>
-    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
-      <stop offset="0%" stop-color="#141820"/>
-      <stop offset="100%" stop-color="#090B0E"/>
+    <linearGradient id="bg" x1="15%" y1="0%" x2="85%" y2="100%">
+      <stop offset="0%" stop-color="#1E2026"/>
+      <stop offset="50%" stop-color="#111216"/>
+      <stop offset="100%" stop-color="#090A0C"/>
     </linearGradient>
-    <linearGradient id="accent" x1="0%" y1="0%" x2="100%" y2="0%">
-      <stop offset="0%" stop-color="#22D3EE"/>
-      <stop offset="100%" stop-color="#38BDF8"/>
+    <linearGradient id="rim" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#525661"/>
+      <stop offset="45%" stop-color="#292C33"/>
+      <stop offset="100%" stop-color="#191B20"/>
     </linearGradient>
+    <linearGradient id="bar" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="68%" stop-color="#ECECE8"/>
+      <stop offset="100%" stop-color="#D5DDD9"/>
+    </linearGradient>
+    <radialGradient id="glow" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#4BB8AC" stop-opacity="0.22"/>
+      <stop offset="52%" stop-color="#4BB8AC" stop-opacity="0.06"/>
+      <stop offset="100%" stop-color="#4BB8AC" stop-opacity="0"/>
+    </radialGradient>
   </defs>
-  <rect x="24" y="24" width="464" height="464" rx="104" fill="url(#bg)" stroke="#232A38" stroke-width="10"/>
-  <!-- 顶部淡出文字行 -->
-  <rect x="136" y="132" width="240" height="26" rx="13" fill="#475569" opacity="0.55"/>
-  <!-- 聚焦引导箭头 -->
-  <polygon points="82,226 122,256 82,286" fill="#22D3EE"/>
-  <!-- 当前高亮提词行 -->
-  <rect x="142" y="236" width="288" height="40" rx="20" fill="url(#accent)"/>
+  <rect x="24" y="24" width="464" height="464" rx="104" fill="url(#bg)" stroke="url(#rim)" stroke-width="10"/>
+  <!-- 柔和光学径向微光 -->
+  <ellipse cx="256" cy="256" rx="190" ry="110" fill="url(#glow)"/>
+  <!-- 顶部已读淡出文字行 -->
+  <rect x="144" y="132" width="214" height="22" rx="11" fill="#5A5D66" opacity="0.52"/>
+  <!-- 聚焦阅读基准引导三角（光学青点睛） -->
+  <path d="M84 228 L120 256 L84 284 Z" fill="#5FC7BB" stroke="#5FC7BB" stroke-width="8" stroke-linejoin="round"/>
+  <!-- 当前高亮提词行（象牙银白高光） -->
+  <rect x="144" y="236" width="284" height="40" rx="20" fill="url(#bar)"/>
   <!-- 下方待读文字行 -->
-  <rect x="136" y="316" width="256" height="28" rx="14" fill="#E2E8F0" opacity="0.9"/>
-  <rect x="136" y="370" width="184" height="24" rx="12" fill="#94A3B8" opacity="0.6"/>
+  <rect x="144" y="316" width="244" height="24" rx="12" fill="#A8ACB5" opacity="0.78"/>
+  <rect x="144" y="366" width="168" height="20" rx="10" fill="#5A5D66" opacity="0.58"/>
 </svg>
