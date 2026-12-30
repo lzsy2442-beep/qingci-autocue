@@ -20,7 +20,7 @@
 | 构建 | `build-common.ps1` 管独立暂存目录、输出互斥和原子替换。Android 默认核验发布密钥，个人测试使用 `-DevelopmentKey`。 |
 | Windows | `windows/src/LitePrompterApp.cs` 管窗口、WebView2 麦克风授权与原生桥接，同目录的 `Setup.cs`、`Uninstall.cs`、`InstallFiles.cs` 管安装、升级和卸载。`windows/build_pc.ps1` 构建程序及多尺寸透明圆角 `LitePrompter.ico`，安装器将其用于快捷方式。 |
 | Android | `android/src/com/liteprompter/tablet/MainActivity.java` 管本地资源、麦克风运行时授权、文件选取、导出和生命周期存盘。同目录 `VoiceInput.java` 串行管理 AudioRecord 采音与启动全零回退，`VoiceFeatures.java` 计算音量和周期性并过滤高频摩擦及短周期共振，只向页面传递数值。构建运行 `android/build_apk.ps1`。 |
-| 文档与宣传 | 安装、校验及旧端口稿库恢复见 `README.md`，公开安装包见 GitHub v1.7.2 Release，功能介绍见 `产品简介.md`。`v1.7.2` 新功能 28 秒 4K60 宣传片为 `轻词提词器_v1.7.2宣传片_4K.mp4`，制作脚本、1080p Flow 素材、配乐与验收抽帧见 `宣传制作/v1.7.2宣传片/`；前序 Windows 版 4K60 成片为 `轻词提词器_Windows新版宣传片_4K.mp4`。宣传片制作全流程已沉淀为工作区技能 `.agents/skills/promo-video-production/SKILL.md`（含参考手册与通用成片核验脚本）。 |
+| 文档与宣传 | 安装、校验及旧端口稿库恢复见 `README.md`，公开安装包见 GitHub v1.7.6 Release，功能介绍见 `产品简介.md`。`v1.7.2` 新功能 28 秒 4K60 宣传片为 `轻词提词器_v1.7.2宣传片_4K.mp4`，制作脚本、1080p Flow 素材、配乐与验收抽帧见 `宣传制作/v1.7.2宣传片/`；前序 Windows 版 4K60 成片为 `轻词提词器_Windows新版宣传片_4K.mp4`。宣传片制作全流程已沉淀为工作区技能 `.agents/skills/promo-video-production/SKILL.md`（含参考手册与通用成片核验脚本）。 |
 
 ## 改动时要守住的约定
 
@@ -141,5 +141,7 @@
 - **2026-12-22 · 工作区冗余文件清理**　清理 5 个历史版本的 10 个旧安装包（`v1.7.1`–`v1.7.5` 的 Windows Setup 与 Android APK，约 4.04 MB）、8 份已于 `v1.7.6` 闭环的历史代码审查/复审报告（`v1.7.0`/`v1.7.3`/`v1.7.4`/`v1.7.5`，约 91 KB）、根目录空目录 `play/` 及 `宣传制作/v1.7.2宣传片/__pycache__/`（1 个 `.pyc`，68.2 KB），合计清理 19 个文件与 2 个目录（约 4.20 MB）。已通过目录与 `git status -s -u` 核对：全部 Git 跟踪源码与构建脚本零改动，`v1.7.6` 双端安装包、`.agents/skills/promo-video-production/`、全部宣传成片及 `宣传制作/v1.7.2宣传片/` 核心工程素材均完好保留。同步移除本文「从哪里改」中指向已删复审报告的失效入口行。产品基线保持 v1.7.6。
 
 - **2026-12-31 · GitHub 仓库核对与交接文档同步**　核对确认 `v1.7.6` 全部 Web/PWA、Windows、Android 源码、构建脚本与公开文档自 `a1b6022` 以来无新增改动，远端 `origin/main` 代码已处于最新状态；将 `2026-12-22` 工作区冗余清理后的 `PROJECT_CONTEXT.md` 变更提交并推送至 GitHub `origin/main`。本地 `v1.7.6` 双端安装包、`.agents/` 与宣传视频素材保留在本地（GitHub Releases 公开包仍为 `v1.7.2`，可按需另行发布 `v1.7.6` Release）。产品基线保持 v1.7.6。
+
+- **2026-12-31 · GitHub v1.7.6 Release 发布**　在 GitHub 发布 `轻词提词器 v1.7.6`（标签 `v1.7.6`），上传 `LitePrompter-v1.7.6-Windows-Setup.exe`（`683,520` B）与 `LitePrompter-v1.7.6.apk`（`292,545` B）。匿名下载实测两条公开直链均返回 HTTP 200 且远端 SHA-256 与本地完全一致；同步更新 `README.md` 下载直链与本文档并推送至 `origin/main`。产品基线保持 v1.7.6。
 
 按 `AGENTS.md` 约定，任务开始时先读本文，结束时更新受影响的基线、文件地图，并追加交付结果、验证范围和遗留事项。
